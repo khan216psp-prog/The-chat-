@@ -1,0 +1,17 @@
+name: Build PSP EBOOT
+on: [push]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: pspdev/pspdev:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile EBOOT.PBP
+        run: make
+      - name: Upload EBOOT
+        uses: actions/upload-artifact@v4
+        with:
+          name: PSPDiscord-EBOOT
+          path: EBOOT.PBP

@@ -10,9 +10,9 @@
 #include <pspnet_resolver.h>
 #include <psprtc.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
@@ -271,14 +271,11 @@ int connect_wifi_direct(char *ip_out, size_t ip_len) {
 }
 
 void run_pairing_server(char *token_out, size_t token_max) {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int server_fd = sceNetInetSocket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) return;
 
     int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    int flags = fcntl(server_fd, F_GETFL, 0);
-    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
+    sceNetInetSetsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -286,11 +283,11 @@ void run_pairing_server(char *token_out, size_t token_max) {
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(SERVER_PORT);
 
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(server_fd);
+    if (sceNetInetBind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        sceNetInetClose(server_fd);
         return;
     }
-    listen(server_fd, 2);
+    sceNetInetListen(server_fd, 2);
 
     SceCtrlData pad;
     char req[2048];
@@ -301,15 +298,27 @@ void run_pairing_server(char *token_out, size_t token_max) {
             break;
         }
 
-        struct sockaddr_in client_addr;
-        socklen_t client_len = sizeof(client_addr);
-        int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
-        if (client_fd < 0) {
+        // Use PSP-native sceNetInetSelect with 50ms timeout instead of fcntl()!
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(server_fd, &readfds);
+
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 50000; // 50ms
+
+        int ready = sceNetInetSelect(server_fd + 1, &readfds, NULL, NULL, &tv);
+        if (ready <= 0) {
             sceDisplayWaitVblankStart();
             continue;
         }
 
-        int n = recv(client_fd, req, sizeof(req) - 1, 0);
+        struct sockaddr_in client_addr;
+        socklen_t client_len = sizeof(client_addr);
+        int client_fd = sceNetInetAccept(server_fd, (struct sockaddr *)&client_addr, &client_len);
+        if (client_fd < 0) continue;
+
+        int n = sceNetInetRecv(client_fd, req, sizeof(req) - 1, 0);
         if (n > 0) {
             req[n] = '\0';
 
@@ -325,14 +334,14 @@ void run_pairing_server(char *token_out, size_t token_max) {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
                     "<html><body style='background:#23272A;color:#fff;font-family:sans-serif;text-align:center;padding:40px;'>"
                     "<h2>Paired! Check your PSP screen.</h2></body></html>";
-                send(client_fd, ok_resp, strlen(ok_resp), 0);
+                sceNetInetSend(client_fd, ok_resp, strlen(ok_resp), 0);
 
                 FILE *f = fopen("token.txt", "w");
                 if (f) {
                     fprintf(f, "%s", token_out);
                     fclose(f);
                 }
-                close(client_fd);
+                sceNetInetClose(client_fd);
                 break;
             }
 
@@ -349,11 +358,11 @@ void run_pairing_server(char *token_out, size_t token_max) {
                 "<button type='submit' style='padding:12px 24px;background:#5865F2;color:#fff;border:none;border-radius:6px;font-weight:bold;'>Pair PSP</button>"
                 "</form></body></html>";
 
-            send(client_fd, html_response, strlen(html_response), 0);
+            sceNetInetSend(client_fd, html_response, strlen(html_response), 0);
         }
-        close(client_fd);
+        sceNetInetClose(client_fd);
     }
-    close(server_fd);
+    sceNetInetClose(server_fd);
 }
 
 int main(void) {
@@ -394,7 +403,6 @@ int main(void) {
         sceKernelDelayThread(2 * 1000 * 1000);
     }
 
-    // Let PSP kernel clean up network modules safely on exit without manual sceNetTerm() race
     if (g_running) {
         sceKernelExitGame();
     } else {

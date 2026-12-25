@@ -23,6 +23,7 @@
 
 PSP_MODULE_INFO("pspClient", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
+PSP_MAIN_THREAD_STACK_SIZE_KB(512);
 PSP_HEAP_SIZE_KB(-1024);
 
 #define SCREEN_WIDTH  480
@@ -31,6 +32,10 @@ PSP_HEAP_SIZE_KB(-1024);
 #define SERVER_PORT   8080
 
 static unsigned int __attribute__((aligned(16))) gu_list[262144];
+
+// Put QR buffers in static BSS memory instead of the thread stack to prevent stack corruption
+static uint8_t qr_code_buf[qrcodegen_BUFFER_LEN_MAX];
+static uint8_t qr_temp_buf[qrcodegen_BUFFER_LEN_MAX];
 
 int exit_callback(int arg1, int arg2, void *common) {
     sceKernelExitGame();
@@ -49,7 +54,6 @@ void SetupCallbacks(void) {
     if (thid >= 0) sceKernelStartThread(thid, 0, 0);
 }
 
-// Initialize GU so Sony system dialogs (sceUtilityNetconf) don't crash on null GU state
 void init_gu(void) {
     sceGuInit();
     sceGuStart(GU_DIRECT, gu_list);
@@ -70,42 +74,55 @@ void draw_rect(int x, int y, int w, int h, uint32_t color) {
     uint32_t *vram = (uint32_t *)0x44000000;
 
     for (int dy = 0; dy < h; dy++) {
-        if (y + dy < 0 || y + dy >= SCREEN_HEIGHT) continue;
+        int py = y + dy;
+        if (py < 0 || py >= SCREEN_HEIGHT) continue;
         for (int dx = 0; dx < w; dx++) {
-            if (x + dx < 0 || x + dx >= SCREEN_WIDTH) continue;
-            vram[(y + dy) * BUF_WIDTH + (x + dx)] = color;
+            int px = x + dx;
+            if (px < 0 || px >= SCREEN_WIDTH) continue;
+            vram[py * BUF_WIDTH + px] = color;
         }
     }
 }
 
+// Optimized QR renderer for IPS PSP displays (high contrast, anti-glare quiet zone)
 void render_qr_code(const char *url) {
-    uint8_t qrcode[qrcodegen_BUFFER_LEN_MAX];
-    uint8_t tempBuffer[qrcodegen_BUFFER_LEN_MAX];
+    memset(qr_code_buf, 0, sizeof(qr_code_buf));
+    memset(qr_temp_buf, 0, sizeof(qr_temp_buf));
 
     bool ok = qrcodegen_encodeText(
-        url, tempBuffer, qrcode,
+        url,
+        qr_temp_buf,
+        qr_code_buf,
         qrcodegen_Ecc_LOW,
-        qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
-        qrcodegen_Mask_AUTO, true
+        qrcodegen_VERSION_MIN,
+        10, // Cap version at 10 (57x57 modules) so pixels stay large & sharp on 480x272
+        qrcodegen_Mask_AUTO,
+        true
     );
-    if (!ok) return;
+    if (!ok) {
+        pspDebugScreenPrintf("QR encode failed!\n");
+        return;
+    }
 
-    int size = qrcodegen_getSize(qrcode);
-    int border = 4;
+    int size = qrcodegen_getSize(qr_code_buf);
+    int border = 4; // 4-module quiet zone
     int total_modules = size + (border * 2);
 
-    int scale = 200 / total_modules;
+    // Maximized integer pixel scale for 272px height (leaves top 32px for URL text)
+    int scale = 228 / total_modules;
     if (scale < 3) scale = 3;
 
     int qr_px = total_modules * scale;
     int start_x = (SCREEN_WIDTH - qr_px) / 2;
-    int start_y = (SCREEN_HEIGHT - qr_px) / 2 + 16;
+    int start_y = 32 + ((SCREEN_HEIGHT - 32 - qr_px) / 2);
 
-    draw_rect(start_x, start_y, qr_px, qr_px, 0xFFFFFFFF);
+    // Slight off-white (0xFFF2F2F2) prevents IPS backlight bloom on phone cameras
+    draw_rect(start_x, start_y, qr_px, qr_px, 0xFFF2F2F2);
 
+    // Deep black modules
     for (int y = 0; y < size; y++) {
         for (int x = 0; x < size; x++) {
-            if (qrcodegen_getModule(qrcode, x, y)) {
+            if (qrcodegen_getModule(qr_code_buf, x, y)) {
                 draw_rect(
                     start_x + (x + border) * scale,
                     start_y + (y + border) * scale,
@@ -259,21 +276,26 @@ void run_pairing_server(const char *expected_code, char *token_out, size_t token
 int main(void) {
     SetupCallbacks();
     init_gu();
+
+    char ip_addr[32] = {0};
+    int wifi_ok = connect_wifi_dialog(ip_addr, sizeof(ip_addr));
+
+    // Shut down GU cleanly so direct VRAM / pspDebugScreen has full display ownership
+    sceGuTerm();
+    sceDisplaySetMode(0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    sceDisplaySetFrameBuf((void *)0x44000000, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE);
+
     pspDebugScreenInitEx((void *)0x44000000, PSP_DISPLAY_PIXEL_FORMAT_8888, 0);
     pspDebugScreenSetBackColor(0xFF000000);
     pspDebugScreenSetTextColor(0xFFFFFFFF);
 
-    char ip_addr[32] = {0};
-    if (connect_wifi_dialog(ip_addr, sizeof(ip_addr)) < 0) {
+    if (wifi_ok < 0) {
         pspDebugScreenClear();
         pspDebugScreenPrintf("Wi-Fi connection cancelled or failed.\nExiting in 3 seconds...");
         sceKernelDelayThread(3 * 1000 * 1000);
         sceKernelExitGame();
         return 0;
     }
-
-    // Switch display back to buffer 0 (0x44000000) after GU dialog finishes
-    sceDisplaySetFrameBuf((void *)0x44000000, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE);
 
     srand(time(NULL));
     int pair_code = 1000 + (rand() % 9000);
@@ -284,8 +306,7 @@ int main(void) {
     snprintf(pair_url, sizeof(pair_url), "http://%s:%d/pair?code=%d", ip_addr, SERVER_PORT, pair_code);
 
     pspDebugScreenClear();
-    pspDebugScreenPrintf("Scan QR on Android to connect PSP Discord:\n");
-    pspDebugScreenPrintf("URL: %s\n", pair_url);
+    pspDebugScreenPrintf("Scan QR on Android: %s\n", pair_url);
 
     render_qr_code(pair_url);
 

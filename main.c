@@ -10,7 +10,6 @@
 #include <pspnet_resolver.h>
 #include <psprtc.h>
 #include <sys/socket.h>
-#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -277,6 +276,10 @@ void run_pairing_server(char *token_out, size_t token_max) {
     int opt = 1;
     sceNetInetSetsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
+    // Set 50ms timeout directly via SO_RCVTIMEO (no select/fd_set headers needed!)
+    int timeout_us = 50000;
+    sceNetInetSetsockopt(server_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout_us, sizeof(timeout_us));
+
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -298,25 +301,13 @@ void run_pairing_server(char *token_out, size_t token_max) {
             break;
         }
 
-        // Use PSP-native sceNetInetSelect with 50ms timeout instead of fcntl()!
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        FD_SET(server_fd, &readfds);
-
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = 50000; // 50ms
-
-        int ready = sceNetInetSelect(server_fd + 1, &readfds, NULL, NULL, &tv);
-        if (ready <= 0) {
-            sceDisplayWaitVblankStart();
-            continue;
-        }
-
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         int client_fd = sceNetInetAccept(server_fd, (struct sockaddr *)&client_addr, &client_len);
-        if (client_fd < 0) continue;
+        if (client_fd < 0) {
+            sceDisplayWaitVblankStart();
+            continue;
+        }
 
         int n = sceNetInetRecv(client_fd, req, sizeof(req) - 1, 0);
         if (n > 0) {

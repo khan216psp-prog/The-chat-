@@ -1,6 +1,7 @@
 #include <pspkernel.h>
 #include <pspdebug.h>
 #include <pspdisplay.h>
+#include <pspgu.h>
 #include <pspctrl.h>
 #include <psputility.h>
 #include <psputility_netconf.h>
@@ -29,6 +30,8 @@ PSP_HEAP_SIZE_KB(-1024);
 #define BUF_WIDTH     512
 #define SERVER_PORT   8080
 
+static unsigned int __attribute__((aligned(16))) gu_list[262144];
+
 int exit_callback(int arg1, int arg2, void *common) {
     sceKernelExitGame();
     return 0;
@@ -46,21 +49,31 @@ void SetupCallbacks(void) {
     if (thid >= 0) sceKernelStartThread(thid, 0, 0);
 }
 
+// Initialize GU so Sony system dialogs (sceUtilityNetconf) don't crash on null GU state
+void init_gu(void) {
+    sceGuInit();
+    sceGuStart(GU_DIRECT, gu_list);
+    sceGuDrawBuffer(GU_PSM_8888, (void *)0, BUF_WIDTH);
+    sceGuDispBuffer(SCREEN_WIDTH, SCREEN_HEIGHT, (void *)0x88000, BUF_WIDTH);
+    sceGuDepthBuffer((void *)0x110000, BUF_WIDTH);
+    sceGuOffset(2048 - (SCREEN_WIDTH / 2), 2048 - (SCREEN_HEIGHT / 2));
+    sceGuViewport(2048, 2048, SCREEN_WIDTH, SCREEN_HEIGHT);
+    sceGuScissor(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    sceGuEnable(GU_SCISSOR_TEST);
+    sceGuFinish();
+    sceGuSync(0, 0);
+    sceDisplayWaitVblankStart();
+    sceGuDisplay(GU_TRUE);
+}
+
 void draw_rect(int x, int y, int w, int h, uint32_t color) {
-    void *fb_addr = NULL;
-    int buf_width = BUF_WIDTH;
-    int pixel_format = PSP_DISPLAY_PIXEL_FORMAT_8888;
-
-    sceDisplayGetFrameBuf(&fb_addr, &buf_width, &pixel_format, PSP_DISPLAY_SETBUF_NEXTFRAME);
-    if (!fb_addr) fb_addr = (void *)0x44000000;
-
-    uint32_t *vram = (uint32_t *)((uintptr_t)fb_addr | 0x40000000);
+    uint32_t *vram = (uint32_t *)0x44000000;
 
     for (int dy = 0; dy < h; dy++) {
         if (y + dy < 0 || y + dy >= SCREEN_HEIGHT) continue;
         for (int dx = 0; dx < w; dx++) {
             if (x + dx < 0 || x + dx >= SCREEN_WIDTH) continue;
-            vram[(y + dy) * buf_width + (x + dx)] = color;
+            vram[(y + dy) * BUF_WIDTH + (x + dx)] = color;
         }
     }
 }
@@ -132,6 +145,12 @@ int connect_wifi_dialog(char *ip_out, size_t ip_len) {
 
     int done = 0;
     while (!done) {
+        sceGuStart(GU_DIRECT, gu_list);
+        sceGuClearColor(0xFF000000);
+        sceGuClear(GU_COLOR_BUFFER_BIT);
+        sceGuFinish();
+        sceGuSync(0, 0);
+
         switch (sceUtilityNetconfGetStatus()) {
             case PSP_UTILITY_DIALOG_VISIBLE:
                 sceUtilityNetconfUpdate(1);
@@ -146,6 +165,7 @@ int connect_wifi_dialog(char *ip_out, size_t ip_len) {
                 break;
         }
         sceDisplayWaitVblankStart();
+        sceGuSwapBuffers();
     }
 
     int state = 0;
@@ -238,7 +258,8 @@ void run_pairing_server(const char *expected_code, char *token_out, size_t token
 
 int main(void) {
     SetupCallbacks();
-    pspDebugScreenInit();
+    init_gu();
+    pspDebugScreenInitEx((void *)0x44000000, PSP_DISPLAY_PIXEL_FORMAT_8888, 0);
     pspDebugScreenSetBackColor(0xFF000000);
     pspDebugScreenSetTextColor(0xFFFFFFFF);
 
@@ -250,6 +271,9 @@ int main(void) {
         sceKernelExitGame();
         return 0;
     }
+
+    // Switch display back to buffer 0 (0x44000000) after GU dialog finishes
+    sceDisplaySetFrameBuf((void *)0x44000000, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE);
 
     srand(time(NULL));
     int pair_code = 1000 + (rand() % 9000);

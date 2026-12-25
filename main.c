@@ -1,10 +1,8 @@
 #include <pspkernel.h>
 #include <pspdebug.h>
 #include <pspdisplay.h>
-#include <pspgu.h>
 #include <pspctrl.h>
 #include <psputility.h>
-#include <psputility_netconf.h>
 #include <pspwlan.h>
 #include <pspnet.h>
 #include <pspnet_inet.h>
@@ -31,7 +29,6 @@ PSP_HEAP_SIZE_KB(-1024);
 #define BUF_WIDTH     512
 #define SERVER_PORT   8080
 
-static unsigned int __attribute__((aligned(16))) gu_list[262144];
 static uint8_t qr_code_buf[qrcodegen_BUFFER_LEN_MAX];
 static uint8_t qr_temp_buf[qrcodegen_BUFFER_LEN_MAX];
 
@@ -50,22 +47,6 @@ int CallbackThread(SceSize args, void *argp) {
 void SetupCallbacks(void) {
     int thid = sceKernelCreateThread("update_thread", CallbackThread, 0x11, 0xFA0, 0, 0);
     if (thid >= 0) sceKernelStartThread(thid, 0, 0);
-}
-
-void init_gu(void) {
-    sceGuInit();
-    sceGuStart(GU_DIRECT, gu_list);
-    sceGuDrawBuffer(GU_PSM_8888, (void *)0, BUF_WIDTH);
-    sceGuDispBuffer(SCREEN_WIDTH, SCREEN_HEIGHT, (void *)0x88000, BUF_WIDTH);
-    sceGuDepthBuffer((void *)0x110000, BUF_WIDTH);
-    sceGuOffset(2048 - (SCREEN_WIDTH / 2), 2048 - (SCREEN_HEIGHT / 2));
-    sceGuViewport(2048, 2048, SCREEN_WIDTH, SCREEN_HEIGHT);
-    sceGuScissor(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
-    sceGuEnable(GU_SCISSOR_TEST);
-    sceGuFinish();
-    sceGuSync(0, 0);
-    sceDisplayWaitVblankStart();
-    sceGuDisplay(GU_TRUE);
 }
 
 void draw_rect(int x, int y, int w, int h, uint32_t color) {
@@ -112,7 +93,7 @@ void render_qr_code(const char *url) {
     int start_x = (SCREEN_WIDTH - qr_px) / 2;
     int start_y = 32 + ((SCREEN_HEIGHT - 32 - qr_px) / 2);
 
-    // Anti-glare off-white background for IPS screens
+    // Off-white background prevents IPS screen glare on mobile cameras
     draw_rect(start_x, start_y, qr_px, qr_px, 0xFFF2F2F2);
 
     for (int y = 0; y < size; y++) {
@@ -128,75 +109,55 @@ void render_qr_code(const char *url) {
     }
 }
 
-int connect_wifi_dialog(char *ip_out, size_t ip_len) {
-    if (sceWlanGetSwitchState() != 1) {
-        pspDebugScreenPrintf("WLAN switch is OFF! Turn it ON and restart.\n");
-        sceKernelDelayThread(4 * 1000 * 1000);
-        return -1;
-    }
+int connect_wifi_direct(char *ip_out, size_t ip_len) {
+    // Load PSP network modules using the universal sceUtilityLoadModule API
+    sceUtilityLoadModule(PSP_MODULE_NET_COMMON);
+    sceUtilityLoadModule(PSP_MODULE_NET_INET);
 
-    sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
-    sceUtilityLoadNetModule(PSP_NET_MODULE_INET);
+    if (sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024) < 0) return -1;
+    if (sceNetInetInit() < 0) return -2;
+    if (sceNetApctlInit(0x8000, 48) < 0) return -3;
 
-    sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024);
-    sceNetInetInit();
-    sceNetApctlInit(0x8000, 48);
-
-    pspUtilityNetconfData data;
-    memset(&data, 0, sizeof(data));
-    data.base.size = sizeof(data);
-    data.base.language = PSP_SYSTEMPARAM_LANGUAGE_ENGLISH;
-    data.base.buttonSwap = PSP_UTILITY_ACCEPT_CROSS;
-    data.base.graphicsThread = 17;
-    data.base.accessThread = 19;
-    data.base.fontThread = 18;
-    data.base.soundThread = 16;
-    data.action = PSP_NETCONF_ACTION_CONNECTAP;
-
-    sceUtilityNetconfInitStart(&data);
-
-    int done = 0;
-    while (!done) {
-        sceGuStart(GU_DIRECT, gu_list);
-        sceGuClearColor(0xFF000000);
-        sceGuClear(GU_COLOR_BUFFER_BIT);
-        sceGuFinish();
-        sceGuSync(0, 0);
-
-        switch (sceUtilityNetconfGetStatus()) {
-            case PSP_UTILITY_DIALOG_VISIBLE:
-                sceUtilityNetconfUpdate(1);
-                break;
-            case PSP_UTILITY_DIALOG_QUIT:
-                sceUtilityNetconfShutdownStart();
-                break;
-            case PSP_UTILITY_DIALOG_NONE:
-                done = 1;
-                break;
-            default:
-                break;
-        }
-        sceDisplayWaitVblankStart();
-        sceGuSwapBuffers();
-    }
+    // Connect to Wi-Fi profile #1 (works automatically in PPSSPP and real PSP saved connection #1)
+    if (sceNetApctlConnect(1) < 0) return -4;
 
     int state = 0;
-    sceNetApctlGetState(&state);
-    if (state != PSP_NET_APCTL_STATE_GOT_IP) {
-        return -1;
+    int last_state = -1;
+    int timeout = 0;
+
+    while (1) {
+        sceNetApctlGetState(&state);
+        if (state != last_state) {
+            pspDebugScreenPrintf("Wi-Fi state: %d...\n", state);
+            last_state = state;
+        }
+        if (state == PSP_NET_APCTL_STATE_GOT_IP) {
+            break;
+        }
+        sceKernelDelayThread(100 * 1000);
+        timeout++;
+        if (timeout > 150) { // 15-second timeout
+            return -5;
+        }
     }
 
     union SceNetApctlInfo info;
+    memset(&info, 0, sizeof(info));
     if (sceNetApctlGetInfo(PSP_NET_APCTL_INFO_IP, &info) == 0) {
         snprintf(ip_out, ip_len, "%s", info.ip);
         return 0;
     }
-    return -1;
+
+    snprintf(ip_out, ip_len, "127.0.0.1");
+    return 0;
 }
 
 void run_pairing_server(char *token_out, size_t token_max) {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) return;
+    if (server_fd < 0) {
+        pspDebugScreenPrintf("Socket error!\n");
+        return;
+    }
 
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -208,6 +169,7 @@ void run_pairing_server(char *token_out, size_t token_max) {
     addr.sin_port = htons(SERVER_PORT);
 
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        pspDebugScreenPrintf("Bind port 8080 failed!\n");
         close(server_fd);
         return;
     }
@@ -269,22 +231,17 @@ void run_pairing_server(char *token_out, size_t token_max) {
 
 int main(void) {
     SetupCallbacks();
-    init_gu();
-
-    char ip_addr[32] = {0};
-    int wifi_ok = connect_wifi_dialog(ip_addr, sizeof(ip_addr));
-
-    sceGuTerm();
-
-    // Pass NULL (offset 0) to pspDebugScreenInitEx—passing 0x44000000 doubles the base address to 0x88000000 and crashes!
-    pspDebugScreenInitEx(NULL, PSP_DISPLAY_PIXEL_FORMAT_8888, 0);
+    pspDebugScreenInit();
     pspDebugScreenSetBackColor(0xFF000000);
     pspDebugScreenSetTextColor(0xFFFFFFFF);
 
-    if (wifi_ok < 0) {
-        pspDebugScreenClear();
-        pspDebugScreenPrintf("Wi-Fi connection cancelled or failed.\nExiting in 3 seconds...");
-        sceKernelDelayThread(3 * 1000 * 1000);
+    pspDebugScreenPrintf("Connecting Wi-Fi...\n");
+
+    char ip_addr[32] = {0};
+    int wifi_err = connect_wifi_direct(ip_addr, sizeof(ip_addr));
+    if (wifi_err < 0) {
+        pspDebugScreenPrintf("Wi-Fi failed (code %d)!\nEnable WLAN in PPSSPP or check PSP Wi-Fi slot 1.\n", wifi_err);
+        sceKernelDelayThread(5 * 1000 * 1000);
         sceKernelExitGame();
         return 0;
     }

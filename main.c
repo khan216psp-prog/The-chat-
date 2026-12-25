@@ -10,6 +10,7 @@
 #include <pspnet_inet.h>
 #include <pspnet_apctl.h>
 #include <pspnet_resolver.h>
+#include <psprtc.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -17,7 +18,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
 
 #include "qrcodegen.h"
 
@@ -32,8 +32,6 @@ PSP_HEAP_SIZE_KB(-1024);
 #define SERVER_PORT   8080
 
 static unsigned int __attribute__((aligned(16))) gu_list[262144];
-
-// Put QR buffers in static BSS memory instead of the thread stack to prevent stack corruption
 static uint8_t qr_code_buf[qrcodegen_BUFFER_LEN_MAX];
 static uint8_t qr_temp_buf[qrcodegen_BUFFER_LEN_MAX];
 
@@ -84,7 +82,6 @@ void draw_rect(int x, int y, int w, int h, uint32_t color) {
     }
 }
 
-// Optimized QR renderer for IPS PSP displays (high contrast, anti-glare quiet zone)
 void render_qr_code(const char *url) {
     memset(qr_code_buf, 0, sizeof(qr_code_buf));
     memset(qr_temp_buf, 0, sizeof(qr_temp_buf));
@@ -95,7 +92,7 @@ void render_qr_code(const char *url) {
         qr_code_buf,
         qrcodegen_Ecc_LOW,
         qrcodegen_VERSION_MIN,
-        10, // Cap version at 10 (57x57 modules) so pixels stay large & sharp on 480x272
+        10,
         qrcodegen_Mask_AUTO,
         true
     );
@@ -105,21 +102,19 @@ void render_qr_code(const char *url) {
     }
 
     int size = qrcodegen_getSize(qr_code_buf);
-    int border = 4; // 4-module quiet zone
+    int border = 4;
     int total_modules = size + (border * 2);
 
-    // Maximized integer pixel scale for 272px height (leaves top 32px for URL text)
-    int scale = 228 / total_modules;
+    int scale = 224 / total_modules;
     if (scale < 3) scale = 3;
 
     int qr_px = total_modules * scale;
     int start_x = (SCREEN_WIDTH - qr_px) / 2;
     int start_y = 32 + ((SCREEN_HEIGHT - 32 - qr_px) / 2);
 
-    // Slight off-white (0xFFF2F2F2) prevents IPS backlight bloom on phone cameras
+    // Anti-glare off-white background for IPS screens
     draw_rect(start_x, start_y, qr_px, qr_px, 0xFFF2F2F2);
 
-    // Deep black modules
     for (int y = 0; y < size; y++) {
         for (int x = 0; x < size; x++) {
             if (qrcodegen_getModule(qr_code_buf, x, y)) {
@@ -199,8 +194,7 @@ int connect_wifi_dialog(char *ip_out, size_t ip_len) {
     return -1;
 }
 
-void run_pairing_server(const char *expected_code, char *token_out, size_t token_max) {
-    (void)expected_code;
+void run_pairing_server(char *token_out, size_t token_max) {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) return;
 
@@ -244,7 +238,7 @@ void run_pairing_server(const char *expected_code, char *token_out, size_t token
                     "<h2>Paired! Check your PSP screen.</h2></body></html>";
                 send(client_fd, ok_resp, strlen(ok_resp), 0);
 
-                FILE *f = fopen("ms0:/PSP/GAME/pspClient/token.txt", "w");
+                FILE *f = fopen("token.txt", "w");
                 if (f) {
                     fprintf(f, "%s", token_out);
                     fclose(f);
@@ -280,12 +274,10 @@ int main(void) {
     char ip_addr[32] = {0};
     int wifi_ok = connect_wifi_dialog(ip_addr, sizeof(ip_addr));
 
-    // Shut down GU cleanly so direct VRAM / pspDebugScreen has full display ownership
     sceGuTerm();
-    sceDisplaySetMode(0, SCREEN_WIDTH, SCREEN_HEIGHT);
-    sceDisplaySetFrameBuf((void *)0x44000000, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE);
 
-    pspDebugScreenInitEx((void *)0x44000000, PSP_DISPLAY_PIXEL_FORMAT_8888, 0);
+    // Pass NULL (offset 0) to pspDebugScreenInitEx—passing 0x44000000 doubles the base address to 0x88000000 and crashes!
+    pspDebugScreenInitEx(NULL, PSP_DISPLAY_PIXEL_FORMAT_8888, 0);
     pspDebugScreenSetBackColor(0xFF000000);
     pspDebugScreenSetTextColor(0xFFFFFFFF);
 
@@ -297,10 +289,9 @@ int main(void) {
         return 0;
     }
 
-    srand(time(NULL));
-    int pair_code = 1000 + (rand() % 9000);
-    char code_str[8];
-    snprintf(code_str, sizeof(code_str), "%d", pair_code);
+    u64 tick = 0;
+    sceRtcGetCurrentTick(&tick);
+    int pair_code = 1000 + (int)(tick % 9000);
 
     char pair_url[128];
     snprintf(pair_url, sizeof(pair_url), "http://%s:%d/pair?code=%d", ip_addr, SERVER_PORT, pair_code);
@@ -311,10 +302,10 @@ int main(void) {
     render_qr_code(pair_url);
 
     char discord_token[256] = {0};
-    run_pairing_server(code_str, discord_token, sizeof(discord_token));
+    run_pairing_server(discord_token, sizeof(discord_token));
 
     pspDebugScreenClear();
-    pspDebugScreenPrintf("Paired! Saved token to ms0:/PSP/GAME/pspClient/token.txt\n");
+    pspDebugScreenPrintf("Paired! Saved token to token.txt\n");
     sceKernelDelayThread(3 * 1000 * 1000);
 
     sceKernelExitGame();

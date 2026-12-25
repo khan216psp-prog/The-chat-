@@ -9,7 +9,7 @@ ASFLAGS = $(CFLAGS)
 LIBDIR = $(PSPDEV)/psp/lib
 LDFLAGS =
 
-LIBS = -lpspwlan -lpspnet -lpspnet_inet -lpspnet_apctl -lpspnet_resolver \
+LIBS = -lpspgu -lpspwlan -lpspnet -lpspnet_inet -lpspnet_apctl -lpspnet_resolver \
        -lpsputility -lpspdisplay -lpspge -lpspctrl -lpsprtc -lm
 
 EXTRA_TARGETS = EBOOT.PBP

@@ -9,8 +9,7 @@ ASFLAGS = $(CFLAGS)
 LIBDIR = $(PSPDEV)/psp/lib
 LDFLAGS =
 
-# Standard real-hardware PSP networking, GU/display, and system utility libs
-LIBS = -lpspgu -lpspnet -lpspnet_inet -lpspnet_apctl -lpspnet_resolver \
+LIBS = -lpspwlan -lpspnet -lpspnet_inet -lpspnet_apctl -lpspnet_resolver \
        -lpsputility -lpspdisplay -lpspge -lpspctrl -lpsprtc -lm
 
 EXTRA_TARGETS = EBOOT.PBP

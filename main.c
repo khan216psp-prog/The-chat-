@@ -1,26 +1,33 @@
 #include <pspkernel.h>
 #include <pspdebug.h>
-#include <pspsdk.h>
+#include <pspdisplay.h>
+#include <pspctrl.h>
+#include <psputility.h>
+#include <psputility_netconf.h>
+#include <pspwlan.h>
 #include <pspnet.h>
 #include <pspnet_inet.h>
 #include <pspnet_apctl.h>
-#include <psputility.h>
+#include <pspnet_resolver.h>
+#include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <sys/socket.h>
 #include <unistd.h>
-#include <stdlib.h>
-#include <stdio.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
+
 #include "qrcodegen.h"
 
-PSP_MODULE_INFO("PSPDiscord", 0, 1, 0);
+PSP_MODULE_INFO("pspClient", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
+PSP_HEAP_SIZE_KB(-1024); // Leave 1MB for kernel/network modules on real PSP-1000 (32MB RAM)
 
-#define SERVER_IP "192.168.43.1"
-#define TCP_PORT 8888
-#define WEB_PORT 8080
+#define SCREEN_WIDTH  480
+#define SCREEN_HEIGHT 272
+#define BUF_WIDTH     512
+#define SERVER_PORT   8080
 
 int exit_callback(int arg1, int arg2, void *common) {
     sceKernelExitGame();
@@ -34,92 +41,249 @@ int CallbackThread(SceSize args, void *argp) {
     return 0;
 }
 
-void draw_qr_ascii(const uint8_t qrcode[]) {
-    int size = qrcodegen_getSize(qrcode);
-    for (int y = 0; y < size; y += 2) {
-        pspDebugScreenPrintf("   ");
-        for (int x = 0; x < size; x++) {
-            bool top = qrcodegen_getModule(qrcode, x, y);
-            bool bot = (y + 1 < size) ? qrcodegen_getModule(qrcode, x, y + 1) : false;
-            if (top && bot) pspDebugScreenPrintf("#");
-            else if (top)   pspDebugScreenPrintf("^");
-            else if (bot)   pspDebugScreenPrintf(".");
-            else            pspDebugScreenPrintf(" ");
+void SetupCallbacks(void) {
+    int thid = sceKernelCreateThread("update_thread", CallbackThread, 0x11, 0xFA0, 0, 0);
+    if (thid >= 0) sceKernelStartThread(thid, 0, 0);
+}
+
+// Draw solid rectangle directly to the currently active PSP hardware framebuffer
+void draw_rect(int x, int y, int w, int h, uint32_t color) {
+    void *fb_addr = NULL;
+    int buf_width = BUF_WIDTH;
+    int pixel_format = PSP_DISPLAY_PIXEL_FORMAT_8888;
+
+    sceDisplayGetFrameBuf(&fb_addr, &buf_width, &pixel_format, PSP_DISPLAY_SETBUF_NEXTFRAME);
+    if (!fb_addr) fb_addr = (void *)0x44000000;
+
+    // Convert to uncached pointer (0x40000000 OR mask) so CPU writes show up immediately on LCD
+    uint32_t *vram = (uint32_t *)((uintptr_t)fb_addr | 0x40000000);
+
+    for (int dy = 0; dy < h; dy++) {
+        if (y + dy < 0 || y + dy >= SCREEN_HEIGHT) continue;
+        for (int dx = 0; dx < w; dx++) {
+            if (x + dx < 0 || x + dx >= SCREEN_WIDTH) continue;
+            vram[(y + dy) * buf_width + (x + dx)] = color;
         }
-        pspDebugScreenPrintf("\n");
     }
 }
 
-int main(void) {
-    pspDebugScreenInit();
-    int thid = sceKernelCreateThread("update_thread", CallbackThread, 0x11, 0xFA0, 0, 0);
-    if (thid >= 0) sceKernelStartThread(thid, 0, 0);
+// Render crisp black-on-white QR code optimized for real PSP 480x272 LCD
+void render_qr_code(const char *url) {
+    uint8_t qrcode[qrcodegen_BUFFER_LEN_MAX];
+    uint8_t tempBuffer[qrcodegen_BUFFER_LEN_MAX];
+
+    bool ok = qrcodegen_encodeText(
+        url, tempBuffer, qrcode,
+        qrcodegen_Ecc_LOW,
+        qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
+        qrcodegen_Mask_AUTO, true
+    );
+    if (!ok) return;
+
+    int size = qrcodegen_getSize(qrcode);
+    int border = 4; // 4-module white border (quiet zone)
+    int total_modules = size + (border * 2);
+
+    // Calculate integer pixel scale (typically 5x5 or 6x6 pixels per block)
+    int scale = 200 / total_modules;
+    if (scale < 3) scale = 3;
+
+    int qr_px = total_modules * scale;
+    int start_x = (SCREEN_WIDTH - qr_px) / 2;
+    int start_y = (SCREEN_HEIGHT - qr_px) / 2 + 16;
+
+    // Solid white background + quiet zone
+    draw_rect(start_x, start_y, qr_px, qr_px, 0xFFFFFFFF);
+
+    // Solid black QR modules
+    for (int y = 0; y < size; y++) {
+        for (int x = 0; x < size; x++) {
+            if (qrcodegen_getModule(qrcode, x, y)) {
+                draw_rect(
+                    start_x + (x + border) * scale,
+                    start_y + (y + border) * scale,
+                    scale, scale, 0xFF000000
+                );
+            }
+        }
+    }
+}
+
+// Launch official PSP Wi-Fi Connection Dialog on real hardware
+int connect_wifi_dialog(char *ip_out, size_t ip_len) {
+    // Check physical WLAN switch on PSP
+    if (sceWlanGetSwitchState() != 1) {
+        pspDebugScreenPrintf("WLAN switch is OFF! Turn it ON and restart.\n");
+        sceKernelDelayThread(4 * 1000 * 1000);
+        return -1;
+    }
 
     sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
     sceUtilityLoadNetModule(PSP_NET_MODULE_INET);
+
     sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024);
     sceNetInetInit();
     sceNetApctlInit(0x8000, 48);
 
-    pspDebugScreenPrintf("Connecting to Wi-Fi...\n");
-    sceNetApctlConnect(1);
+    pspUtilityNetconfData data;
+    memset(&data, 0, sizeof(data));
+    data.base.size = sizeof(data);
+    data.base.language = PSP_SYSTEMPARAM_LANGUAGE_ENGLISH;
+    data.base.buttonSwap = PSP_UTILITY_ACCEPT_CROSS;
+    data.base.graphicsThread = 17;
+    data.base.accessThread = 19;
+    data.base.fontThread = 18;
+    data.base.soundThread = 16;
+    data.action = PSP_NETCONF_ACTION_CONNECTAP;
+
+    sceUtilityNetconfInitStart(&data);
+
+    int done = 0;
+    while (!done) {
+        switch (sceUtilityNetconfGetStatus()) {
+            case PSP_UTILITY_DIALOG_VISIBLE:
+                sceUtilityNetconfUpdate(1);
+                break;
+            case PSP_UTILITY_DIALOG_QUIT:
+                sceUtilityNetconfShutdownStart();
+                break;
+            case PSP_UTILITY_DIALOG_NONE:
+                done = 1;
+                break;
+            default:
+                break;
+        }
+        sceDisplayWaitVblankStart();
+    }
 
     int state = 0;
-    while (state != PSP_NET_APCTL_STATE_GOT_IP) {
-        sceNetApctlGetState(&state);
-        sceKernelDelayThread(500 * 1000);
+    sceNetApctlGetState(&state);
+    if (state != PSP_NET_APCTL_STATE_GOT_IP) {
+        return -1;
+    }
+
+    union SceNetApctlInfo info;
+    if (sceNetApctlGetInfo(PSP_NET_APCTL_INFO_IP, &info) == 0) {
+        snprintf(ip_out, ip_len, "%s", info.ip);
+        return 0;
+    }
+    return -1;
+}
+
+// Local HTTP Server listening on real PSP Wi-Fi IP
+void run_pairing_server(const char *expected_code, char *token_out, size_t token_max) {
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) return;
+
+    int opt = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(SERVER_PORT);
+
+    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(server_fd);
+        return;
+    }
+    listen(server_fd, 2);
+
+    char req[2048];
+    while (1) {
+        struct sockaddr_in client_addr;
+        socklen_t client_len = sizeof(client_addr);
+        int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
+        if (client_fd < 0) continue;
+
+        int n = recv(client_fd, req, sizeof(req) - 1, 0);
+        if (n > 0) {
+            req[n] = '\0';
+
+            // Check if token was submitted
+            char *tok_ptr = strstr(req, "GET /submit?token=");
+            if (tok_ptr) {
+                tok_ptr += strlen("GET /submit?token=");
+                char *end = strpbrk(tok_ptr, " &\r\n");
+                if (end) *end = '\0';
+
+                snprintf(token_out, token_max, "%s", tok_ptr);
+
+                const char *ok_resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                    "<html><body style='background:#23272A;color:#fff;font-family:sans-serif;text-align:center;padding:40px;'>"
+                    "<h2>Paired! Check your PSP screen.</h2></body></html>";
+                send(client_fd, ok_resp, strlen(ok_resp), 0);
+
+                // Save token to Memory Stick
+                FILE *f = fopen("ms0:/PSP/GAME/pspClient/token.txt", "w");
+                if (f) {
+                    fprintf(f, "%s", token_out);
+                    fclose(f);
+                }
+                close(client_fd);
+                break;
+            }
+
+            // Serve mobile pairing form
+            const char *html_response =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/html; charset=UTF-8\r\n"
+                "Connection: close\r\n\r\n"
+                "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>PSP Discord Pair</title></head>"
+                "<body style='background:#313338;color:#fff;font-family:sans-serif;text-align:center;padding:30px;'>"
+                "<h2>PSP Discord Hardware Link</h2>"
+                "<form action='/submit' method='GET'>"
+                "<input type='text' name='token' placeholder='Paste Discord Token' required style='padding:12px;width:85%;border-radius:6px;border:none;'><br><br>"
+                "<button type='submit' style='padding:12px 24px;background:#5865F2;color:#fff;border:none;border-radius:6px;font-weight:bold;'>Pair PSP</button>"
+                "</form></body></html>";
+
+            send(client_fd, html_response, strlen(html_response), 0);
+        }
+        close(client_fd);
+    }
+    close(server_fd);
+}
+
+int main(void) {
+    SetupCallbacks();
+    pspDebugScreenInit();
+    pspDebugScreenSetBackColor(0xFF000000);
+    pspDebugScreenSetTextColor(0xFFFFFFFF);
+
+    char ip_addr[32] = {0};
+    if (connect_wifi_dialog(ip_addr, sizeof(ip_addr)) < 0) {
+        pspDebugScreenClear();
+        pspDebugScreenPrintf("Wi-Fi connection cancelled or failed.\nExiting in 3 seconds...");
+        sceKernelDelayThread(3 * 1000 * 1000);
+        sceKernelExitGame();
+        return 0;
     }
 
     srand(time(NULL));
     int pair_code = 1000 + (rand() % 9000);
+    char code_str[8];
+    snprintf(code_str, sizeof(code_str), "%d", pair_code);
 
-    char url[128];
-    snprintf(url, sizeof(url), "http://%s:%d/pair?code=%d", SERVER_IP, WEB_PORT, pair_code);
-
-    uint8_t qrcode[qrcodegen_BUFFER_LEN_MAX];
-    uint8_t tempBuffer[qrcodegen_BUFFER_LEN_MAX];
-    qrcodegen_encodeText(url, tempBuffer, qrcode, qrcodegen_Ecc_LOW,
-                         qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
-                         qrcodegen_Mask_AUTO, true);
-
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(TCP_PORT);
-    inet_pton(AF_INET, SERVER_IP, &addr.sin_addr);
-
-    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        pspDebugScreenPrintf("Bridge offline! Start node bridge.js in Termux.\n");
-        while (1) sceKernelDelayThread(100000);
-    }
-
-    char reg_msg[32];
-    snprintf(reg_msg, sizeof(reg_msg), "PAIR:%d\n", pair_code);
-    send(sock, reg_msg, strlen(reg_msg), 0);
+    char pair_url[128];
+    snprintf(pair_url, sizeof(pair_url), "http://%s:%d/pair?code=%d", ip_addr, SERVER_PORT, pair_code);
 
     pspDebugScreenClear();
-    pspDebugScreenPrintf("Scan QR on Android to connect PSP Discord:\n\n");
-    draw_qr_ascii(qrcode);
-    pspDebugScreenPrintf("\nURL: %s\nWaiting for scan...\n", url);
+    pspDebugScreenPrintf("Scan QR on Android to connect PSP Discord:\n");
+    pspDebugScreenPrintf("URL: %s\n", pair_url);
 
-    char buf[512];
-    bool paired = false;
-    while (1) {
-        int len = recv(sock, buf, sizeof(buf) - 1, 0);
-        if (len > 0) {
-            buf[len] = '\0';
-            if (!paired && strstr(buf, "PAIRED_OK") != NULL) {
-                paired = true;
-                pspDebugScreenClear();
-                pspDebugScreenPrintf("QR Scanned! Connected to Discord:\n----------------------------------\n");
-                continue;
-            }
-            if (paired) {
-                pspDebugScreenPrintf("%s", buf);
-            }
-        }
-        sceKernelDelayThread(50 * 1000);
-    }
+    // Draw crisp hardware-compatible QR code
+    render_qr_code(pair_url);
+
+    char discord_token[256] = {0};
+    run_pairing_server(code_str, discord_token, sizeof(discord_token));
+
+    pspDebugScreenClear();
+    pspDebugScreenPrintf("Paired! Saved token to ms0:/PSP/GAME/pspClient/token.txt\n");
+    sceKernelDelayThread(3 * 1000 * 1000);
+
+    sceKernelExitGame();
     return 0;
 }

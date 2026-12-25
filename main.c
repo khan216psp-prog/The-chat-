@@ -22,7 +22,7 @@
 
 PSP_MODULE_INFO("pspClient", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
-PSP_HEAP_SIZE_KB(-1024); // Leave 1MB for kernel/network modules on real PSP-1000 (32MB RAM)
+PSP_HEAP_SIZE_KB(-1024);
 
 #define SCREEN_WIDTH  480
 #define SCREEN_HEIGHT 272
@@ -46,7 +46,6 @@ void SetupCallbacks(void) {
     if (thid >= 0) sceKernelStartThread(thid, 0, 0);
 }
 
-// Draw solid rectangle directly to the currently active PSP hardware framebuffer
 void draw_rect(int x, int y, int w, int h, uint32_t color) {
     void *fb_addr = NULL;
     int buf_width = BUF_WIDTH;
@@ -55,7 +54,6 @@ void draw_rect(int x, int y, int w, int h, uint32_t color) {
     sceDisplayGetFrameBuf(&fb_addr, &buf_width, &pixel_format, PSP_DISPLAY_SETBUF_NEXTFRAME);
     if (!fb_addr) fb_addr = (void *)0x44000000;
 
-    // Convert to uncached pointer (0x40000000 OR mask) so CPU writes show up immediately on LCD
     uint32_t *vram = (uint32_t *)((uintptr_t)fb_addr | 0x40000000);
 
     for (int dy = 0; dy < h; dy++) {
@@ -67,7 +65,6 @@ void draw_rect(int x, int y, int w, int h, uint32_t color) {
     }
 }
 
-// Render crisp black-on-white QR code optimized for real PSP 480x272 LCD
 void render_qr_code(const char *url) {
     uint8_t qrcode[qrcodegen_BUFFER_LEN_MAX];
     uint8_t tempBuffer[qrcodegen_BUFFER_LEN_MAX];
@@ -81,10 +78,9 @@ void render_qr_code(const char *url) {
     if (!ok) return;
 
     int size = qrcodegen_getSize(qrcode);
-    int border = 4; // 4-module white border (quiet zone)
+    int border = 4;
     int total_modules = size + (border * 2);
 
-    // Calculate integer pixel scale (typically 5x5 or 6x6 pixels per block)
     int scale = 200 / total_modules;
     if (scale < 3) scale = 3;
 
@@ -92,10 +88,8 @@ void render_qr_code(const char *url) {
     int start_x = (SCREEN_WIDTH - qr_px) / 2;
     int start_y = (SCREEN_HEIGHT - qr_px) / 2 + 16;
 
-    // Solid white background + quiet zone
     draw_rect(start_x, start_y, qr_px, qr_px, 0xFFFFFFFF);
 
-    // Solid black QR modules
     for (int y = 0; y < size; y++) {
         for (int x = 0; x < size; x++) {
             if (qrcodegen_getModule(qrcode, x, y)) {
@@ -109,9 +103,7 @@ void render_qr_code(const char *url) {
     }
 }
 
-// Launch official PSP Wi-Fi Connection Dialog on real hardware
 int connect_wifi_dialog(char *ip_out, size_t ip_len) {
-    // Check physical WLAN switch on PSP
     if (sceWlanGetSwitchState() != 1) {
         pspDebugScreenPrintf("WLAN switch is OFF! Turn it ON and restart.\n");
         sceKernelDelayThread(4 * 1000 * 1000);
@@ -170,8 +162,8 @@ int connect_wifi_dialog(char *ip_out, size_t ip_len) {
     return -1;
 }
 
-// Local HTTP Server listening on real PSP Wi-Fi IP
 void run_pairing_server(const char *expected_code, char *token_out, size_t token_max) {
+    (void)expected_code;
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) return;
 
@@ -201,7 +193,6 @@ void run_pairing_server(const char *expected_code, char *token_out, size_t token
         if (n > 0) {
             req[n] = '\0';
 
-            // Check if token was submitted
             char *tok_ptr = strstr(req, "GET /submit?token=");
             if (tok_ptr) {
                 tok_ptr += strlen("GET /submit?token=");
@@ -216,7 +207,6 @@ void run_pairing_server(const char *expected_code, char *token_out, size_t token
                     "<h2>Paired! Check your PSP screen.</h2></body></html>";
                 send(client_fd, ok_resp, strlen(ok_resp), 0);
 
-                // Save token to Memory Stick
                 FILE *f = fopen("ms0:/PSP/GAME/pspClient/token.txt", "w");
                 if (f) {
                     fprintf(f, "%s", token_out);
@@ -226,7 +216,6 @@ void run_pairing_server(const char *expected_code, char *token_out, size_t token
                 break;
             }
 
-            // Serve mobile pairing form
             const char *html_response =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/html; charset=UTF-8\r\n"
@@ -274,7 +263,6 @@ int main(void) {
     pspDebugScreenPrintf("Scan QR on Android to connect PSP Discord:\n");
     pspDebugScreenPrintf("URL: %s\n", pair_url);
 
-    // Draw crisp hardware-compatible QR code
     render_qr_code(pair_url);
 
     char discord_token[256] = {0};

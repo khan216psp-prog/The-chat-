@@ -26,6 +26,11 @@ PSP_HEAP_SIZE_KB(-1024);
 #define BUF_WIDTH     512
 #define SERVER_PORT   8080
 
+// PSP native non-blocking socket option (avoids fcntl & select headers)
+#ifndef SO_NBIO
+#define SO_NBIO 0x1009
+#endif
+
 #define QR_SIZE 29
 static uint8_t qr_modules[QR_SIZE][QR_SIZE];
 static uint8_t qr_is_func[QR_SIZE][QR_SIZE];
@@ -251,11 +256,12 @@ int connect_wifi_direct(char *ip_out, size_t ip_len) {
         sceNetApctlGetState(&state);
         if (state != last_state) {
             pspDebugScreenPrintf("Wi-Fi state: %d...\n", state);
+            sceDisplayWaitVblankStart();
             last_state = state;
         }
         if (state == PSP_NET_APCTL_STATE_GOT_IP) break;
-        sceKernelDelayThread(100 * 1000);
-        if (++timeout > 150) return -5;
+        sceDisplayWaitVblankStart();
+        if (++timeout > 900) return -5; // ~15 seconds at 60fps
     }
 
     union SceNetApctlInfo info;
@@ -276,9 +282,9 @@ void run_pairing_server(char *token_out, size_t token_max) {
     int opt = 1;
     sceNetInetSetsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    // Set 50ms timeout directly via SO_RCVTIMEO (no select/fd_set headers needed!)
-    int timeout_us = 50000;
-    sceNetInetSetsockopt(server_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout_us, sizeof(timeout_us));
+    // Set non-blocking mode using PSP native SO_NBIO (0x1009)
+    int nbio = 1;
+    sceNetInetSetsockopt(server_fd, SOL_SOCKET, SO_NBIO, &nbio, sizeof(nbio));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -308,6 +314,10 @@ void run_pairing_server(char *token_out, size_t token_max) {
             sceDisplayWaitVblankStart();
             continue;
         }
+
+        // Put accepted client socket back in blocking mode for clean recv/send
+        int block = 0;
+        sceNetInetSetsockopt(client_fd, SOL_SOCKET, SO_NBIO, &block, sizeof(block));
 
         int n = sceNetInetRecv(client_fd, req, sizeof(req) - 1, 0);
         if (n > 0) {
@@ -358,11 +368,17 @@ void run_pairing_server(char *token_out, size_t token_max) {
 
 int main(void) {
     SetupCallbacks();
+
+    // Explicitly initialize display mode & VRAM framebuffer so Vulkan/OpenGL/PSP LCD renders immediately
+    sceDisplaySetMode(0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    sceDisplaySetFrameBuf((void *)0x44000000, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE);
+
     pspDebugScreenInit();
     pspDebugScreenSetBackColor(0xFF000000);
     pspDebugScreenSetTextColor(0xFFFFFFFF);
 
     pspDebugScreenPrintf("Connecting Wi-Fi...\n");
+    sceDisplayWaitVblankStart();
 
     char ip_addr[32] = {0};
     int wifi_err = connect_wifi_direct(ip_addr, sizeof(ip_addr));
@@ -384,6 +400,7 @@ int main(void) {
     pspDebugScreenPrintf("Scan QR (START to exit): %s\n", pair_url);
 
     render_qr_code(pair_url);
+    sceDisplayWaitVblankStart();
 
     char discord_token[256] = {0};
     run_pairing_server(discord_token, sizeof(discord_token));

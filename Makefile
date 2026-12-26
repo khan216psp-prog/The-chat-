@@ -9,7 +9,6 @@ ASFLAGS = $(CFLAGS)
 LIBDIR = $(PSPDEV)/psp/lib
 LDFLAGS =
 
-# Link mbedTLS for direct TLS 1.2 WebSocket & HTTPS Discord API + PSP GU/OSK/Net
 LIBS = -lmbedtls -lmbedx509 -lmbedcrypto \
        -lpspgu -lpspwlan -lpspnet -lpspnet_inet -lpspnet_apctl -lpspnet_resolver \
        -lpsputility -lpspdisplay -lpspge -lpspctrl -lpsprtc -lm

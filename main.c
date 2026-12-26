@@ -28,7 +28,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/base64.h>
 
-PSP_MODULE_INFO("pspClient", 0, 3, 0);
+PSP_MODULE_INFO("pspClient", 0, 3, 1);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_MAIN_THREAD_STACK_SIZE_KB(512);
 PSP_HEAP_SIZE_KB(-2048);
@@ -209,8 +209,8 @@ void render_qr_code(const char *url) {
     generate_qr_v4(url);
 
     int border = 4;
-    int total_modules = QR_SIZE + (border * 2); // 41 modules
-    int scale = 5; // 205x205 px
+    int total_modules = QR_SIZE + (border * 2);
+    int scale = 5;
 
     int qr_px = total_modules * scale;
     int start_x = (SCREEN_WIDTH - qr_px) / 2;
@@ -275,7 +275,7 @@ int connect_wifi_direct(void) {
 }
 
 // ============================================================================
-// MBEDTLS SOCKET TRANSPORT (STATIC CONTEXT TO PREVENT STACK OVERFLOW)
+// MBEDTLS SOCKET TRANSPORT
 // ============================================================================
 typedef struct {
     int fd;
@@ -450,7 +450,7 @@ int ws_recv_text(TlsClient *tc, char *out, size_t max_out) {
 }
 
 // ============================================================================
-// DISCORD REMOTE AUTH QR LOGIN FLOW (STATIC BUFFERS — ZERO STACK CRASHES)
+// DISCORD REMOTE AUTH QR LOGIN FLOW (WITH DIAGNOSTIC STATUS)
 // ============================================================================
 static mbedtls_pk_context g_pk;
 static mbedtls_entropy_context g_pk_entropy;
@@ -497,10 +497,12 @@ int discord_qr_login(char *token_out, size_t token_max) {
     sceRtcGetCurrentTick(&tick);
     if (mbedtls_ctr_drbg_seed(&g_pk_drbg, mbedtls_entropy_func, &g_pk_entropy,
                               (const unsigned char *)&tick, sizeof(tick)) != 0) {
+        pspDebugScreenPrintf("Err: RNG seed failed\n");
         goto fail_pk;
     }
 
     if (mbedtls_pk_setup(&g_pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) != 0) {
+        pspDebugScreenPrintf("Err: PK setup failed\n");
         goto fail_pk;
     }
     mbedtls_rsa_set_padding(mbedtls_pk_rsa(g_pk), MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
@@ -519,6 +521,7 @@ int discord_qr_login(char *token_out, size_t token_max) {
         pspDebugScreenPrintf("Generating QR security key (first boot only)...\n");
         sceDisplayWaitVblankStart();
         if (mbedtls_rsa_gen_key(mbedtls_pk_rsa(g_pk), mbedtls_ctr_drbg_random, &g_pk_drbg, 2048, 65537) != 0) {
+            pspDebugScreenPrintf("Err: RSA keygen failed\n");
             goto fail_pk;
         }
         int klen = mbedtls_pk_write_key_der(&g_pk, g_kbuf, sizeof(g_kbuf));
@@ -532,11 +535,15 @@ int discord_qr_login(char *token_out, size_t token_max) {
     }
 
     int der_len = mbedtls_pk_write_pubkey_der(&g_pk, g_der_buf, sizeof(g_der_buf));
-    if (der_len <= 0) goto fail_pk;
+    if (der_len <= 0) {
+        pspDebugScreenPrintf("Err: Pubkey DER failed\n");
+        goto fail_pk;
+    }
     unsigned char *der_start = g_der_buf + sizeof(g_der_buf) - der_len;
 
     size_t pub_b64_len = 0;
     if (mbedtls_base64_encode(g_pub_b64, sizeof(g_pub_b64), &pub_b64_len, der_start, der_len) != 0) {
+        pspDebugScreenPrintf("Err: Base64 failed\n");
         goto fail_pk;
     }
     g_pub_b64[pub_b64_len] = '\0';
@@ -544,29 +551,34 @@ int discord_qr_login(char *token_out, size_t token_max) {
     pspDebugScreenPrintf("Connecting to Discord Remote Auth...\n");
     sceDisplayWaitVblankStart();
 
-    if (tls_connect(&g_tls, "remote-auth-gateway.discord.gg", 443) < 0) {
+    int tls_err = tls_connect(&g_tls, "remote-auth-gateway.discord.gg", 443);
+    if (tls_err < 0) {
+        pspDebugScreenPrintf("Err: TLS connect failed (%d)\n", tls_err);
         goto fail_pk;
     }
 
-    // Properly terminated CRLF (\r\n) on every header line!
-    const char *ws_req =
+    char ws_req[512];
+    snprintf(ws_req, sizeof(ws_req),
         "GET /?v=2 HTTP/1.1\r\n"
         "Host: remote-auth-gateway.discord.gg\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         "Origin: https://discord.com"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n";
+        "Sec-WebSocket-Version: 13\r\n\r\n");
     mbedtls_ssl_write(&g_tls.ssl, (const unsigned char *)ws_req, strlen(ws_req));
 
     char http_hdr[1024];
     int hn = mbedtls_ssl_read(&g_tls.ssl, (unsigned char *)http_hdr, sizeof(http_hdr) - 1);
     if (hn <= 0) {
+        pspDebugScreenPrintf("Err: WS handshake empty read\n");
         tls_close(&g_tls);
         goto fail_pk;
     }
     http_hdr[hn] = '\0';
     if (!strstr(http_hdr, "101")) {
+        http_hdr[60] = '\0';
+        pspDebugScreenPrintf("Err: WS rejected: %s\n", http_hdr);
         tls_close(&g_tls);
         goto fail_pk;
     }
@@ -579,7 +591,10 @@ int discord_qr_login(char *token_out, size_t token_max) {
         if (pad.Buttons & PSP_CTRL_START) break;
 
         int n = ws_recv_text(&g_tls, g_ws_msg, sizeof(g_ws_msg));
-        if (n <= 0) break;
+        if (n <= 0) {
+            pspDebugScreenPrintf("Err: WS closed (%d)\n", n);
+            break;
+        }
 
         char op[32];
         extract_json_str(g_ws_msg, "op", op, sizeof(op));
@@ -779,7 +794,6 @@ int open_psp_osk(char *out_text, size_t max_len) {
     size_t i = 0;
     while (outtext[i] && i < max_len - 1) {
         char ch = (char)(outtext[i] & 0x7F);
-        // Escape quotes/backslashes so JSON never breaks
         if (ch == '"' || ch == '\\') ch = '\'';
         out_text[i] = ch;
         i++;
@@ -869,9 +883,13 @@ int main(void) {
 
     if (token[0] == '\0') {
         if (discord_qr_login(token, sizeof(token)) < 0 || token[0] == '\0') {
-            pspDebugScreenClear();
-            pspDebugScreenPrintf("QR Login cancelled or failed.\n");
-            sceKernelDelayThread(2 * 1000 * 1000);
+            pspDebugScreenPrintf("QR Login failed. Press START to exit.\n");
+            while (g_running) {
+                SceCtrlData pad;
+                sceCtrlPeekBufferPositive(&pad, 1);
+                if (pad.Buttons & PSP_CTRL_START) break;
+                sceDisplayWaitVblankStart();
+            }
             if (g_running) sceKernelExitGame();
             else sceKernelSleepThread();
             return 0;

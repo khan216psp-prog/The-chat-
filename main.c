@@ -88,7 +88,7 @@ void generate_qr_v4(const char *text) {
     qr_draw_finder(3, 3);
     qr_draw_finder(QR_SIZE - 4, 3);
     qr_draw_finder(3, QR_SIZE - 4);
-    qr_draw_align(26, 26); // Version 4 alignment center is (26, 26)
+    qr_draw_align(26, 26);
 
     for (int i = 0; i < QR_SIZE; i++) {
         if (!qr_is_func[6][i]) qr_set_func(i, 6, (i % 2 == 0));
@@ -107,7 +107,6 @@ void generate_qr_v4(const char *text) {
     }
     qr_set_func(8, QR_SIZE - 8, 1);
 
-    // Version 4-L = 80 data codewords + 20 EC codewords = 100 total
     uint8_t codewords[100];
     memset(codewords, 0, sizeof(codewords));
 
@@ -136,7 +135,6 @@ void generate_qr_v4(const char *text) {
         codewords[i] = ((i - used_bytes) % 2 == 0) ? 0xEC : 0x11;
     }
 
-    // Reed-Solomon degree 20 EC generator
     uint8_t gen[21] = {1};
     uint8_t root = 1;
     for (int i = 0; i < 20; i++) {
@@ -211,8 +209,8 @@ void render_qr_code(const char *url) {
     generate_qr_v4(url);
 
     int border = 4;
-    int total_modules = QR_SIZE + (border * 2); // 41 modules
-    int scale = 5; // 41 * 5 = 205x205 px (crisp on IPS PSP LCD)
+    int total_modules = QR_SIZE + (border * 2);
+    int scale = 5;
 
     int qr_px = total_modules * scale;
     int start_x = (SCREEN_WIDTH - qr_px) / 2;
@@ -234,7 +232,7 @@ void render_qr_code(const char *url) {
 }
 
 // ============================================================================
-// PSP SYSTEM CALLBACKS & NETWORK INIT
+// PSP SYSTEM CALLBACKS & NETWORK INIT (Exact working sequence from earlier)
 // ============================================================================
 int exit_callback(int arg1, int arg2, void *common) {
     g_running = 0;
@@ -258,12 +256,12 @@ int connect_wifi_direct(void) {
     sceUtilityLoadModule(PSP_MODULE_NET_COMMON);
     sceUtilityLoadModule(PSP_MODULE_NET_INET);
 
-    if (sceNetInit(256 * 1024, 42, 4 * 1024, 42, 4 * 1024) < 0) return -1;
+    if (sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024) < 0) return -1;
     if (sceNetInetInit() < 0) return -2;
-    if (sceNetResolverInit() < 0) return -3;
-    if (sceNetApctlInit(0x8000, 48) < 0) return -4;
+    if (sceNetApctlInit(0x8000, 48) < 0) return -3;
+    sceNetResolverInit();
 
-    if (sceNetApctlConnect(1) < 0) return -5;
+    if (sceNetApctlConnect(1) < 0) return -4;
 
     int state = 0;
     int timeout = 0;
@@ -271,9 +269,9 @@ int connect_wifi_direct(void) {
         sceNetApctlGetState(&state);
         if (state == PSP_NET_APCTL_STATE_GOT_IP) return 0;
         sceDisplayWaitVblankStart();
-        if (++timeout > 900) return -6;
+        if (++timeout > 900) return -5;
     }
-    return -7;
+    return -6;
 }
 
 // ============================================================================
@@ -327,7 +325,6 @@ int tls_connect(TlsClient *tc, const char *host, int port) {
     mbedtls_entropy_init(&tc->entropy);
     mbedtls_ctr_drbg_init(&tc->ctr_drbg);
 
-    // Seed RNG using PSP hardware RTC tick
     u64 tick = 0;
     sceRtcGetCurrentTick(&tick);
     mbedtls_ctr_drbg_seed(&tc->ctr_drbg, mbedtls_entropy_func, &tc->entropy, (const unsigned char *)&tick, sizeof(tick));
@@ -367,7 +364,7 @@ int ws_send_text(TlsClient *tc, const char *msg) {
     size_t hlen = 0;
     uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
 
-    header[0] = 0x81; // FIN + Text
+    header[0] = 0x81;
     if (len <= 125) {
         header[1] = 0x80 | (uint8_t)len;
         hlen = 2;
@@ -420,7 +417,7 @@ int ws_recv_text(TlsClient *tc, char *out, size_t max_out) {
         got += n;
     }
     out[got] = '\0';
-    if (opcode == 8) return -2; // Close frame
+    if (opcode == 8) return -2;
     return (int)got;
 }
 
@@ -473,7 +470,6 @@ int discord_qr_login(char *token_out, size_t token_max) {
         return -1;
     }
 
-    // Export public key in SPKI DER format -> Base64
     unsigned char der_buf[512];
     int der_len = mbedtls_pk_write_pubkey_der(&pk, der_buf, sizeof(der_buf));
     if (der_len < 0) return -2;
@@ -492,7 +488,7 @@ int discord_qr_login(char *token_out, size_t token_max) {
         return -3;
     }
 
-    // WebSocket Upgrade handshake with mandatory Origin: https://discord.com
+    // Proper CRLF (\r\n) on every WebSocket upgrade header line
     const char *ws_req =
         "GET /?v=2 HTTP/1.1\r\n"
         "Host: remote-auth-gateway.discord.gg\r\n"
@@ -592,7 +588,7 @@ int discord_qr_login(char *token_out, size_t token_max) {
 }
 
 // ============================================================================
-// DISCORD REST API CHAT CLIENT (FETCH GUILDS / CHANNELS / MESSAGES + SEND)
+// DISCORD REST API CHAT CLIENT
 // ============================================================================
 int discord_https_req(const char *method, const char *path, const char *token, const char *body, char *resp_out, size_t resp_max) {
     TlsClient tc;
@@ -633,7 +629,6 @@ int discord_https_req(const char *method, const char *path, const char *token, c
     return (int)total;
 }
 
-// Official Sony PSP On-Screen Keyboard (OSK) to type chat messages on PSP
 int open_psp_osk(char *out_text, size_t max_len) {
     sceGuInit();
     sceGuStart(GU_DIRECT, gu_list);
@@ -711,9 +706,6 @@ int open_psp_osk(char *out_text, size_t max_len) {
     return (int)i;
 }
 
-// ============================================================================
-// CHAT UI LOOP (PARSE & DISPLAY MESSAGES + SEND WITH SQUARE BUTTON)
-// ============================================================================
 static char api_buf[32768];
 
 void parse_and_show_messages(const char *raw_http, const char *channel_name) {
@@ -729,7 +721,6 @@ void parse_and_show_messages(const char *raw_http, const char *channel_name) {
     }
     body += 4;
 
-    // Extract up to 12 recent messages ("username":"..." and "content":"...")
     const char *cursor = body;
     int shown = 0;
     while (shown < 12) {
@@ -745,7 +736,6 @@ void parse_and_show_messages(const char *raw_http, const char *channel_name) {
         memcpy(content, c_key, clen);
         content[clen] = '\0';
 
-        // Find author username right after content in Discord message JSON
         char author[32] = "User";
         const char *u_key = strstr(c_end, "\"username\":\"");
         if (u_key) {
@@ -779,8 +769,9 @@ int main(void) {
     pspDebugScreenPrintf("Connecting PSP Wi-Fi...\n");
     sceDisplayWaitVblankStart();
 
-    if (connect_wifi_direct() < 0) {
-        pspDebugScreenPrintf("Wi-Fi connection failed!\n");
+    int wifi_err = connect_wifi_direct();
+    if (wifi_err < 0) {
+        pspDebugScreenPrintf("Wi-Fi connection failed (code %d)!\n", wifi_err);
         sceKernelDelayThread(3 * 1000 * 1000);
         sceKernelExitGame();
         return 0;
@@ -791,15 +782,15 @@ int main(void) {
     if (f) {
         fgets(token, sizeof(token), f);
         fclose(f);
-        // Strip newline
         char *nl = strpbrk(token, "\r\n");
         if (nl) *nl = '\0';
     }
 
     if (token[0] == '\0') {
-        if (discord_qr_login(token, sizeof(token)) < 0 || token[0] == '\0') {
+        int qr_err = discord_qr_login(token, sizeof(token));
+        if (qr_err < 0 || token[0] == '\0') {
             pspDebugScreenClear();
-            pspDebugScreenPrintf("Discord QR Login failed or timed out.\n");
+            pspDebugScreenPrintf("Discord QR Login failed (code %d).\n", qr_err);
             sceKernelDelayThread(3 * 1000 * 1000);
             sceKernelExitGame();
             return 0;
@@ -811,7 +802,6 @@ int main(void) {
         }
     }
 
-    // Fetch first available server (guild) & first text channel automatically
     pspDebugScreenClear();
     pspDebugScreenPrintf("Loading Discord servers & channels...\n");
     sceDisplayWaitVblankStart();
@@ -831,10 +821,8 @@ int main(void) {
         if (discord_https_req("GET", ch_path, token, NULL, api_buf, sizeof(api_buf)) > 0) {
             const char *body = strstr(api_buf, "\r\n\r\n");
             if (body) {
-                // Find first text channel ("type":0)
                 const char *t0 = strstr(body + 4, "\"type\":0");
                 if (t0) {
-                    // Search backwards or nearby for "id" and "name"
                     const char *search_start = (t0 - 150 > body + 4) ? (t0 - 150) : (body + 4);
                     extract_json_str(search_start, "id", channel_id, sizeof(channel_id));
                     extract_json_str(search_start, "name", channel_name, sizeof(channel_name));

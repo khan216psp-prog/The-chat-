@@ -28,7 +28,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/base64.h>
 
-PSP_MODULE_INFO("pspClient", 0, 3, 4);
+PSP_MODULE_INFO("pspClient", 0, 3, 5);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_MAIN_THREAD_STACK_SIZE_KB(512);
 PSP_HEAP_SIZE_KB(-2048);
@@ -471,7 +471,7 @@ int ws_recv_text(TlsClient *tc, char *out, size_t max_out) {
 }
 
 // ============================================================================
-// DISCORD REMOTE AUTH QR LOGIN FLOW
+// DISCORD REMOTE AUTH QR LOGIN FLOW (PROPER HEADERS -> 101 SWITCHING PROTOCOLS)
 // ============================================================================
 static mbedtls_pk_context g_pk;
 static mbedtls_entropy_context g_pk_entropy;
@@ -581,13 +581,15 @@ int discord_qr_login(char *token_out, size_t token_max) {
         goto fail_pk;
     }
 
-    char ws_req[512];
+    // Properly separated headers with \r\n and standard browser User-Agent so Cloudflare allows upgrade
+    char ws_req[640];
     snprintf(ws_req, sizeof(ws_req),
         "GET /?v=2 HTTP/1.1\r\n"
         "Host: remote-auth-gateway.discord.gg\r\n"
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n"
+        "Origin: https://discord.com"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
-        "Origin: https://discord.com"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n");
     mbedtls_ssl_write(&g_tls.ssl, (const unsigned char *)ws_req, strlen(ws_req));
@@ -601,7 +603,7 @@ int discord_qr_login(char *token_out, size_t token_max) {
     }
     http_hdr[hn] = '\0';
     if (!strstr(http_hdr, "101")) {
-        http_hdr[70] = '\0';
+        http_hdr[80] = '\0';
         pspDebugScreenPrintf("Err: WS rejected: %s\n", http_hdr);
         tls_close(&g_tls);
         goto fail_pk;
@@ -740,7 +742,7 @@ int discord_https_req(const char *method, const char *path, const char *token, c
             "%s %s HTTP/1.1\r\n"
             "Host: discord.com\r\n"
             "Authorization: %s\r\n"
-            "User-Agent: Mozilla/5.0 (PSP)\r\n"
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n"
             "Content-Type: application/json\r\n"
             "Content-Length: %d\r\n"
             "Connection: close\r\n\r\n%s",
@@ -750,7 +752,7 @@ int discord_https_req(const char *method, const char *path, const char *token, c
             "%s %s HTTP/1.1\r\n"
             "Host: discord.com\r\n"
             "Authorization: %s\r\n"
-            "User-Agent: Mozilla/5.0 (PSP)\r\n"
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n"
             "Connection: close\r\n\r\n",
             method, path, token);
     }

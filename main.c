@@ -1,8 +1,10 @@
 #include <pspkernel.h>
 #include <pspdebug.h>
 #include <pspdisplay.h>
+#include <pspgu.h>
 #include <pspctrl.h>
 #include <psputility.h>
+#include <psputility_osk.h>
 #include <pspwlan.h>
 #include <pspnet.h>
 #include <pspnet_inet.h>
@@ -12,60 +14,38 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-PSP_MODULE_INFO("pspClient", 0, 1, 0);
+#include <mbedtls/ssl.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/rsa.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/base64.h>
+
+PSP_MODULE_INFO("pspClient", 0, 2, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
-PSP_HEAP_SIZE_KB(-1024);
+PSP_MAIN_THREAD_STACK_SIZE_KB(512);
+PSP_HEAP_SIZE_KB(-2048);
 
 #define SCREEN_WIDTH  480
 #define SCREEN_HEIGHT 272
 #define BUF_WIDTH     512
-#define SERVER_PORT   8080
 
-// PSP native non-blocking socket option (avoids fcntl & select headers)
-#ifndef SO_NBIO
-#define SO_NBIO 0x1009
-#endif
-
-#define QR_SIZE 29
-static uint8_t qr_modules[QR_SIZE][QR_SIZE];
-static uint8_t qr_is_func[QR_SIZE][QR_SIZE];
+static unsigned int __attribute__((aligned(16))) gu_list[262144];
 static volatile int g_running = 1;
 
-int exit_callback(int arg1, int arg2, void *common) {
-    g_running = 0;
-    sceKernelExitGame();
-    return 0;
-}
-
-int CallbackThread(SceSize args, void *argp) {
-    int cbid = sceKernelCreateCallback("Exit Callback", exit_callback, NULL);
-    sceKernelRegisterExitCallback(cbid);
-    sceKernelSleepThreadCB();
-    return 0;
-}
-
-void SetupCallbacks(void) {
-    int thid = sceKernelCreateThread("update_thread", CallbackThread, 0x11, 0xFA0, 0, 0);
-    if (thid >= 0) sceKernelStartThread(thid, 0, 0);
-}
-
-void draw_rect(int x, int y, int w, int h, uint32_t color) {
-    uint32_t *vram = (uint32_t *)0x44000000;
-    for (int dy = 0; dy < h; dy++) {
-        int py = y + dy;
-        if (py < 0 || py >= SCREEN_HEIGHT) continue;
-        for (int dx = 0; dx < w; dx++) {
-            int px = x + dx;
-            if (px < 0 || px >= SCREEN_WIDTH) continue;
-            vram[py * BUF_WIDTH + px] = color;
-        }
-    }
-}
+// ============================================================================
+// STANDALONE QR VERSION 4-L (33x33) ENCODER (Holds up to 78 ASCII bytes)
+// ============================================================================
+#define QR_SIZE 33
+static uint8_t qr_modules[QR_SIZE][QR_SIZE];
+static uint8_t qr_is_func[QR_SIZE][QR_SIZE];
 
 static void qr_set_func(int x, int y, int dark) {
     if (x >= 0 && x < QR_SIZE && y >= 0 && y < QR_SIZE) {
@@ -101,14 +81,14 @@ static uint8_t gf_mul(uint8_t x, uint8_t y) {
     return z;
 }
 
-void generate_qr_v3(const char *text) {
+void generate_qr_v4(const char *text) {
     memset(qr_modules, 0, sizeof(qr_modules));
     memset(qr_is_func, 0, sizeof(qr_is_func));
 
     qr_draw_finder(3, 3);
     qr_draw_finder(QR_SIZE - 4, 3);
     qr_draw_finder(3, QR_SIZE - 4);
-    qr_draw_align(22, 22);
+    qr_draw_align(26, 26); // Version 4 alignment center is (26, 26)
 
     for (int i = 0; i < QR_SIZE; i++) {
         if (!qr_is_func[6][i]) qr_set_func(i, 6, (i % 2 == 0));
@@ -127,13 +107,14 @@ void generate_qr_v3(const char *text) {
     }
     qr_set_func(8, QR_SIZE - 8, 1);
 
-    uint8_t codewords[70];
+    // Version 4-L = 80 data codewords + 20 EC codewords = 100 total
+    uint8_t codewords[100];
     memset(codewords, 0, sizeof(codewords));
 
     int len = (int)strlen(text);
-    if (len > 53) len = 53;
+    if (len > 78) len = 78;
 
-    uint8_t bits[55 * 8];
+    uint8_t bits[80 * 8];
     memset(bits, 0, sizeof(bits));
     int bit_pos = 0;
 
@@ -143,21 +124,22 @@ void generate_qr_v3(const char *text) {
         uint8_t ch = (uint8_t)text[c];
         for (int i = 7; i >= 0; i--) bits[bit_pos++] = (ch >> i) & 1;
     }
-    for (int i = 0; i < 4 && bit_pos < 55 * 8; i++) bits[bit_pos++] = 0;
+    for (int i = 0; i < 4 && bit_pos < 80 * 8; i++) bits[bit_pos++] = 0;
 
-    for (int i = 0; i < 55; i++) {
+    for (int i = 0; i < 80; i++) {
         uint8_t b = 0;
         for (int j = 0; j < 8; j++) b = (b << 1) | bits[i * 8 + j];
         codewords[i] = b;
     }
     int used_bytes = (bit_pos + 7) / 8;
-    for (int i = used_bytes; i < 55; i++) {
+    for (int i = used_bytes; i < 80; i++) {
         codewords[i] = ((i - used_bytes) % 2 == 0) ? 0xEC : 0x11;
     }
 
-    uint8_t gen[16] = {1};
+    // Reed-Solomon degree 20 EC generator
+    uint8_t gen[21] = {1};
     uint8_t root = 1;
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < 20; i++) {
         for (int j = i + 1; j > 0; j--) {
             gen[j] = gen[j - 1] ^ gf_mul(gen[j], root);
         }
@@ -165,19 +147,19 @@ void generate_qr_v3(const char *text) {
         root = gf_mul(root, 0x02);
     }
 
-    uint8_t rem[15];
+    uint8_t rem[20];
     memset(rem, 0, sizeof(rem));
-    for (int i = 0; i < 55; i++) {
+    for (int i = 0; i < 80; i++) {
         uint8_t factor = codewords[i] ^ rem[0];
-        memmove(rem, rem + 1, 14);
-        rem[14] = 0;
-        for (int j = 0; j < 15; j++) {
-            rem[j] ^= gf_mul(gen[14 - j], factor);
+        memmove(rem, rem + 1, 19);
+        rem[19] = 0;
+        for (int j = 0; j < 20; j++) {
+            rem[j] ^= gf_mul(gen[19 - j], factor);
         }
     }
-    memcpy(codewords + 55, rem, 15);
+    memcpy(codewords + 80, rem, 20);
 
-    int total_bits = 70 * 8;
+    int total_bits = 100 * 8;
     int bit_idx = 0;
     int upward = 1;
 
@@ -212,16 +194,29 @@ void generate_qr_v3(const char *text) {
     for (int i = 0; i < 7; i++) qr_modules[QR_SIZE - 7 + i][8] = (fmt >> (14 - i)) & 1;
 }
 
+void draw_rect(int x, int y, int w, int h, uint32_t color) {
+    uint32_t *vram = (uint32_t *)0x44000000;
+    for (int dy = 0; dy < h; dy++) {
+        int py = y + dy;
+        if (py < 0 || py >= SCREEN_HEIGHT) continue;
+        for (int dx = 0; dx < w; dx++) {
+            int px = x + dx;
+            if (px < 0 || px >= SCREEN_WIDTH) continue;
+            vram[py * BUF_WIDTH + px] = color;
+        }
+    }
+}
+
 void render_qr_code(const char *url) {
-    generate_qr_v3(url);
+    generate_qr_v4(url);
 
     int border = 4;
-    int total_modules = QR_SIZE + (border * 2);
-    int scale = 6;
+    int total_modules = QR_SIZE + (border * 2); // 41 modules
+    int scale = 5; // 41 * 5 = 205x205 px (crisp on IPS PSP LCD)
 
     int qr_px = total_modules * scale;
     int start_x = (SCREEN_WIDTH - qr_px) / 2;
-    int start_y = 32 + ((SCREEN_HEIGHT - 32 - qr_px) / 2);
+    int start_y = 36 + ((SCREEN_HEIGHT - 36 - qr_px) / 2);
 
     draw_rect(start_x, start_y, qr_px, qr_px, 0xFFFFFFFF);
 
@@ -238,138 +233,542 @@ void render_qr_code(const char *url) {
     }
 }
 
-int connect_wifi_direct(char *ip_out, size_t ip_len) {
-    sceUtilityLoadModule(PSP_MODULE_NET_COMMON);
-    sceUtilityLoadModule(PSP_MODULE_NET_INET);
-
-    if (sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024) < 0) return -1;
-    if (sceNetInetInit() < 0) return -2;
-    if (sceNetApctlInit(0x8000, 48) < 0) return -3;
-
-    if (sceNetApctlConnect(1) < 0) return -4;
-
-    int state = 0;
-    int last_state = -1;
-    int timeout = 0;
-
-    while (g_running) {
-        sceNetApctlGetState(&state);
-        if (state != last_state) {
-            pspDebugScreenPrintf("Wi-Fi state: %d...\n", state);
-            sceDisplayWaitVblankStart();
-            last_state = state;
-        }
-        if (state == PSP_NET_APCTL_STATE_GOT_IP) break;
-        sceDisplayWaitVblankStart();
-        if (++timeout > 900) return -5; // ~15 seconds at 60fps
-    }
-
-    union SceNetApctlInfo info;
-    memset(&info, 0, sizeof(info));
-    if (sceNetApctlGetInfo(PSP_NET_APCTL_INFO_IP, &info) == 0) {
-        snprintf(ip_out, ip_len, "%s", info.ip);
-        return 0;
-    }
-
-    snprintf(ip_out, ip_len, "127.0.0.1");
+// ============================================================================
+// PSP SYSTEM CALLBACKS & NETWORK INIT
+// ============================================================================
+int exit_callback(int arg1, int arg2, void *common) {
+    g_running = 0;
+    sceKernelExitGame();
     return 0;
 }
 
-void run_pairing_server(char *token_out, size_t token_max) {
-    int server_fd = sceNetInetSocket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) return;
+int CallbackThread(SceSize args, void *argp) {
+    int cbid = sceKernelCreateCallback("Exit Callback", exit_callback, NULL);
+    sceKernelRegisterExitCallback(cbid);
+    sceKernelSleepThreadCB();
+    return 0;
+}
 
-    int opt = 1;
-    sceNetInetSetsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+void SetupCallbacks(void) {
+    int thid = sceKernelCreateThread("update_thread", CallbackThread, 0x11, 0xFA0, 0, 0);
+    if (thid >= 0) sceKernelStartThread(thid, 0, 0);
+}
 
-    // Set non-blocking mode using PSP native SO_NBIO (0x1009)
-    int nbio = 1;
-    sceNetInetSetsockopt(server_fd, SOL_SOCKET, SO_NBIO, &nbio, sizeof(nbio));
+int connect_wifi_direct(void) {
+    sceUtilityLoadModule(PSP_MODULE_NET_COMMON);
+    sceUtilityLoadModule(PSP_MODULE_NET_INET);
+
+    if (sceNetInit(256 * 1024, 42, 4 * 1024, 42, 4 * 1024) < 0) return -1;
+    if (sceNetInetInit() < 0) return -2;
+    if (sceNetResolverInit() < 0) return -3;
+    if (sceNetApctlInit(0x8000, 48) < 0) return -4;
+
+    if (sceNetApctlConnect(1) < 0) return -5;
+
+    int state = 0;
+    int timeout = 0;
+    while (g_running) {
+        sceNetApctlGetState(&state);
+        if (state == PSP_NET_APCTL_STATE_GOT_IP) return 0;
+        sceDisplayWaitVblankStart();
+        if (++timeout > 900) return -6;
+    }
+    return -7;
+}
+
+// ============================================================================
+// MBEDTLS SOCKET TRANSPORT OVER PSP SCENETINET
+// ============================================================================
+typedef struct {
+    int fd;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context ctr_drbg;
+} TlsClient;
+
+static int psp_net_send(void *ctx, const unsigned char *buf, size_t len) {
+    int fd = *(int *)ctx;
+    int ret = sceNetInetSend(fd, buf, len, 0);
+    if (ret < 0) return MBEDTLS_ERR_SSL_WANT_WRITE;
+    return ret;
+}
+
+static int psp_net_recv(void *ctx, unsigned char *buf, size_t len) {
+    int fd = *(int *)ctx;
+    int ret = sceNetInetRecv(fd, buf, len, 0);
+    if (ret < 0) return MBEDTLS_ERR_SSL_WANT_READ;
+    return ret;
+}
+
+int tls_connect(TlsClient *tc, const char *host, int port) {
+    memset(tc, 0, sizeof(TlsClient));
+    tc->fd = -1;
+
+    struct hostent *he = gethostbyname(host);
+    if (!he) return -1;
+
+    tc->fd = sceNetInetSocket(AF_INET, SOCK_STREAM, 0);
+    if (tc->fd < 0) return -2;
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(SERVER_PORT);
+    addr.sin_port = htons(port);
+    memcpy(&addr.sin_addr, he->h_addr_list[0], he->h_length);
 
-    if (sceNetInetBind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        sceNetInetClose(server_fd);
-        return;
+    if (sceNetInetConnect(tc->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        sceNetInetClose(tc->fd);
+        return -3;
     }
-    sceNetInetListen(server_fd, 2);
 
-    SceCtrlData pad;
-    char req[2048];
+    mbedtls_ssl_init(&tc->ssl);
+    mbedtls_ssl_config_init(&tc->conf);
+    mbedtls_entropy_init(&tc->entropy);
+    mbedtls_ctr_drbg_init(&tc->ctr_drbg);
+
+    // Seed RNG using PSP hardware RTC tick
+    u64 tick = 0;
+    sceRtcGetCurrentTick(&tick);
+    mbedtls_ctr_drbg_seed(&tc->ctr_drbg, mbedtls_entropy_func, &tc->entropy, (const unsigned char *)&tick, sizeof(tick));
+
+    mbedtls_ssl_config_defaults(&tc->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+    mbedtls_ssl_conf_authmode(&tc->conf, MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_ssl_conf_rng(&tc->conf, mbedtls_ctr_drbg_random, &tc->ctr_drbg);
+
+    mbedtls_ssl_setup(&tc->ssl, &tc->conf);
+    mbedtls_ssl_set_hostname(&tc->ssl, host);
+    mbedtls_ssl_set_bio(&tc->ssl, &tc->fd, psp_net_send, psp_net_recv, NULL);
+
+    int ret;
+    while ((ret = mbedtls_ssl_handshake(&tc->ssl)) != 0) {
+        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            return -4;
+        }
+    }
+    return 0;
+}
+
+void tls_close(TlsClient *tc) {
+    mbedtls_ssl_close_notify(&tc->ssl);
+    if (tc->fd >= 0) sceNetInetClose(tc->fd);
+    mbedtls_ssl_free(&tc->ssl);
+    mbedtls_ssl_config_free(&tc->conf);
+    mbedtls_ctr_drbg_free(&tc->ctr_drbg);
+    mbedtls_entropy_free(&tc->entropy);
+}
+
+// ============================================================================
+// WEBSOCKET FRAMING OVER TLS FOR DISCORD REMOTE AUTH V2
+// ============================================================================
+int ws_send_text(TlsClient *tc, const char *msg) {
+    size_t len = strlen(msg);
+    uint8_t header[10];
+    size_t hlen = 0;
+    uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
+
+    header[0] = 0x81; // FIN + Text
+    if (len <= 125) {
+        header[1] = 0x80 | (uint8_t)len;
+        hlen = 2;
+    } else {
+        header[1] = 0x80 | 126;
+        header[2] = (len >> 8) & 0xFF;
+        header[3] = len & 0xFF;
+        hlen = 4;
+    }
+    memcpy(header + hlen, mask, 4);
+    hlen += 4;
+
+    uint8_t *frame = (uint8_t *)malloc(hlen + len);
+    if (!frame) return -1;
+    memcpy(frame, header, hlen);
+    for (size_t i = 0; i < len; i++) {
+        frame[hlen + i] = ((uint8_t)msg[i]) ^ mask[i & 3];
+    }
+
+    size_t sent = 0;
+    while (sent < hlen + len) {
+        int r = mbedtls_ssl_write(&tc->ssl, frame + sent, (hlen + len) - sent);
+        if (r <= 0) { free(frame); return -1; }
+        sent += r;
+    }
+    free(frame);
+    return 0;
+}
+
+int ws_recv_text(TlsClient *tc, char *out, size_t max_out) {
+    uint8_t hdr[2];
+    int r = mbedtls_ssl_read(&tc->ssl, hdr, 2);
+    if (r <= 0) return -1;
+
+    uint8_t opcode = hdr[0] & 0x0F;
+    size_t len = hdr[1] & 0x7F;
+    if (len == 126) {
+        uint8_t ext[2];
+        if (mbedtls_ssl_read(&tc->ssl, ext, 2) <= 0) return -1;
+        len = (ext[0] << 8) | ext[1];
+    } else if (len == 127) {
+        return -1;
+    }
+
+    if (len >= max_out) len = max_out - 1;
+    size_t got = 0;
+    while (got < len) {
+        int n = mbedtls_ssl_read(&tc->ssl, (unsigned char *)out + got, len - got);
+        if (n <= 0) return -1;
+        got += n;
+    }
+    out[got] = '\0';
+    if (opcode == 8) return -2; // Close frame
+    return (int)got;
+}
+
+// ============================================================================
+// DISCORD REMOTE AUTH QR LOGIN FLOW (OFFICIAL DISCORD APP SCANNER)
+// ============================================================================
+static void base64_to_base64url(char *str) {
+    size_t w = 0;
+    for (size_t r = 0; str[r]; r++) {
+        if (str[r] == '+') str[w++] = '-';
+        else if (str[r] == '/') str[w++] = '_';
+        else if (str[r] == '=') continue;
+        else str[w++] = str[r];
+    }
+    str[w] = '\0';
+}
+
+static void extract_json_str(const char *json, const char *key, char *out, size_t max) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    char *p = strstr(json, pat);
+    if (!p) { out[0] = '\0'; return; }
+    p += strlen(pat);
+    char *e = strchr(p, '"');
+    if (!e) { out[0] = '\0'; return; }
+    size_t len = (size_t)(e - p);
+    if (len >= max) len = max - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+}
+
+int discord_qr_login(char *token_out, size_t token_max) {
+    pspDebugScreenPrintf("Generating RSA-2048 key (wait ~15s on PSP)...\n");
+    sceDisplayWaitVblankStart();
+
+    mbedtls_pk_context pk;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context ctr_drbg;
+    mbedtls_pk_init(&pk);
+    mbedtls_entropy_init(&entropy);
+    mbedtls_ctr_drbg_init(&ctr_drbg);
+
+    u64 tick = 0;
+    sceRtcGetCurrentTick(&tick);
+    mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy, (const unsigned char *)&tick, sizeof(tick));
+
+    mbedtls_pk_setup(&pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
+    mbedtls_rsa_set_padding(mbedtls_pk_rsa(pk), MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
+    if (mbedtls_rsa_gen_key(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr_drbg, 2048, 65537) != 0) {
+        return -1;
+    }
+
+    // Export public key in SPKI DER format -> Base64
+    unsigned char der_buf[512];
+    int der_len = mbedtls_pk_write_pubkey_der(&pk, der_buf, sizeof(der_buf));
+    if (der_len < 0) return -2;
+    unsigned char *der_start = der_buf + sizeof(der_buf) - der_len;
+
+    unsigned char pub_b64[768];
+    size_t pub_b64_len = 0;
+    mbedtls_base64_encode(pub_b64, sizeof(pub_b64), &pub_b64_len, der_start, der_len);
+    pub_b64[pub_b64_len] = '\0';
+
+    pspDebugScreenPrintf("Connecting to Discord Remote Auth...\n");
+    sceDisplayWaitVblankStart();
+
+    TlsClient tc;
+    if (tls_connect(&tc, "remote-auth-gateway.discord.gg", 443) < 0) {
+        return -3;
+    }
+
+    // WebSocket Upgrade handshake with mandatory Origin: https://discord.com
+    const char *ws_req =
+        "GET /?v=2 HTTP/1.1\r\n"
+        "Host: remote-auth-gateway.discord.gg\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Origin: https://discord.com"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    mbedtls_ssl_write(&tc.ssl, (const unsigned char *)ws_req, strlen(ws_req));
+
+    char http_hdr[1024];
+    int hn = mbedtls_ssl_read(&tc.ssl, (unsigned char *)http_hdr, sizeof(http_hdr) - 1);
+    if (hn <= 0 || !strstr(http_hdr, "101")) {
+        tls_close(&tc);
+        return -4;
+    }
+
+    char msg[2048];
+    char out_json[2048];
+    int success = 0;
 
     while (g_running) {
-        sceCtrlPeekBufferPositive(&pad, 1);
-        if (pad.Buttons & PSP_CTRL_START) {
+        int n = ws_recv_text(&tc, msg, sizeof(msg));
+        if (n <= 0) break;
+
+        char op[32];
+        extract_json_str(msg, "op", op, sizeof(op));
+
+        if (strcmp(op, "hello") == 0) {
+            snprintf(out_json, sizeof(out_json), "{\"op\":\"init\",\"encoded_public_key\":\"%s\"}", pub_b64);
+            ws_send_text(&tc, out_json);
+        } else if (strcmp(op, "nonce_proof") == 0) {
+            char enc_nonce[512];
+            extract_json_str(msg, "encrypted_nonce", enc_nonce, sizeof(enc_nonce));
+
+            unsigned char cipher[256];
+            size_t cipher_len = 0;
+            mbedtls_base64_decode(cipher, sizeof(cipher), &cipher_len, (unsigned char *)enc_nonce, strlen(enc_nonce));
+
+            unsigned char plain[64];
+            size_t plain_len = 0;
+            mbedtls_rsa_rsaes_oaep_decrypt(
+                mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr_drbg,
+                MBEDTLS_RSA_PRIVATE, NULL, 0, &plain_len, cipher, plain, sizeof(plain)
+            );
+
+            unsigned char hash[32];
+            mbedtls_sha256(plain, plain_len, hash, 0);
+
+            char proof_b64[64];
+            size_t proof_len = 0;
+            mbedtls_base64_encode((unsigned char *)proof_b64, sizeof(proof_b64), &proof_len, hash, 32);
+            proof_b64[proof_len] = '\0';
+            base64_to_base64url(proof_b64);
+
+            snprintf(out_json, sizeof(out_json), "{\"op\":\"nonce_proof\",\"proof\":\"%s\"}", proof_b64);
+            ws_send_text(&tc, out_json);
+        } else if (strcmp(op, "pending_remote_init") == 0) {
+            char fp[128];
+            extract_json_str(msg, "fingerprint", fp, sizeof(fp));
+
+            char ra_url[192];
+            snprintf(ra_url, sizeof(ra_url), "https://discord.com", fp);
+
+            pspDebugScreenClear();
+            pspDebugScreenPrintf("Open Discord App -> Scan QR Code:\n");
+            render_qr_code(ra_url);
+            sceDisplayWaitVblankStart();
+        } else if (strcmp(op, "pending_ticket") == 0) {
+            pspDebugScreenSetXY(0, 1);
+            pspDebugScreenPrintf("Scanned! Tap 'Log In' on your phone...      \n");
+            sceDisplayWaitVblankStart();
+        } else if (strcmp(op, "finish") == 0) {
+            char enc_tok[1024];
+            extract_json_str(msg, "encrypted_token", enc_tok, sizeof(enc_tok));
+
+            unsigned char cipher[256];
+            size_t cipher_len = 0;
+            mbedtls_base64_decode(cipher, sizeof(cipher), &cipher_len, (unsigned char *)enc_tok, strlen(enc_tok));
+
+            size_t tok_len = 0;
+            mbedtls_rsa_rsaes_oaep_decrypt(
+                mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr_drbg,
+                MBEDTLS_RSA_PRIVATE, NULL, 0, &tok_len, cipher, (unsigned char *)token_out, token_max - 1
+            );
+            token_out[tok_len] = '\0';
+            success = 1;
             break;
         }
-
-        struct sockaddr_in client_addr;
-        socklen_t client_len = sizeof(client_addr);
-        int client_fd = sceNetInetAccept(server_fd, (struct sockaddr *)&client_addr, &client_len);
-        if (client_fd < 0) {
-            sceDisplayWaitVblankStart();
-            continue;
-        }
-
-        // Put accepted client socket back in blocking mode for clean recv/send
-        int block = 0;
-        sceNetInetSetsockopt(client_fd, SOL_SOCKET, SO_NBIO, &block, sizeof(block));
-
-        int n = sceNetInetRecv(client_fd, req, sizeof(req) - 1, 0);
-        if (n > 0) {
-            req[n] = '\0';
-
-            char *tok_ptr = strstr(req, "GET /submit?token=");
-            if (tok_ptr) {
-                tok_ptr += strlen("GET /submit?token=");
-                char *end = strpbrk(tok_ptr, " &\r\n");
-                if (end) *end = '\0';
-
-                snprintf(token_out, token_max, "%s", tok_ptr);
-
-                const char *ok_resp =
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-                    "<html><body style='background:#23272A;color:#fff;font-family:sans-serif;text-align:center;padding:40px;'>"
-                    "<h2>Paired! Check your PSP screen.</h2></body></html>";
-                sceNetInetSend(client_fd, ok_resp, strlen(ok_resp), 0);
-
-                FILE *f = fopen("token.txt", "w");
-                if (f) {
-                    fprintf(f, "%s", token_out);
-                    fclose(f);
-                }
-                sceNetInetClose(client_fd);
-                break;
-            }
-
-            const char *html_response =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/html; charset=UTF-8\r\n"
-                "Connection: close\r\n\r\n"
-                "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                "<title>PSP Discord Pair</title></head>"
-                "<body style='background:#313338;color:#fff;font-family:sans-serif;text-align:center;padding:30px;'>"
-                "<h2>PSP Discord Hardware Link</h2>"
-                "<form action='/submit' method='GET'>"
-                "<input type='text' name='token' placeholder='Paste Discord Token' required style='padding:12px;width:85%;border-radius:6px;border:none;'><br><br>"
-                "<button type='submit' style='padding:12px 24px;background:#5865F2;color:#fff;border:none;border-radius:6px;font-weight:bold;'>Pair PSP</button>"
-                "</form></body></html>";
-
-            sceNetInetSend(client_fd, html_response, strlen(html_response), 0);
-        }
-        sceNetInetClose(client_fd);
     }
-    sceNetInetClose(server_fd);
+
+    tls_close(&tc);
+    mbedtls_pk_free(&pk);
+    mbedtls_ctr_drbg_free(&ctr_drbg);
+    mbedtls_entropy_free(&entropy);
+    return success ? 0 : -5;
+}
+
+// ============================================================================
+// DISCORD REST API CHAT CLIENT (FETCH GUILDS / CHANNELS / MESSAGES + SEND)
+// ============================================================================
+int discord_https_req(const char *method, const char *path, const char *token, const char *body, char *resp_out, size_t resp_max) {
+    TlsClient tc;
+    if (tls_connect(&tc, "discord.com", 443) < 0) return -1;
+
+    char req[2048];
+    int body_len = body ? (int)strlen(body) : 0;
+    if (body && body_len > 0) {
+        snprintf(req, sizeof(req),
+            "%s %s HTTP/1.1\r\n"
+            "Host: discord.com\r\n"
+            "Authorization: %s\r\n"
+            "User-Agent: Mozilla/5.0 (PSP)\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %d\r\n"
+            "Connection: close\r\n\r\n%s",
+            method, path, token, body_len, body);
+    } else {
+        snprintf(req, sizeof(req),
+            "%s %s HTTP/1.1\r\n"
+            "Host: discord.com\r\n"
+            "Authorization: %s\r\n"
+            "User-Agent: Mozilla/5.0 (PSP)\r\n"
+            "Connection: close\r\n\r\n",
+            method, path, token);
+    }
+
+    mbedtls_ssl_write(&tc.ssl, (const unsigned char *)req, strlen(req));
+
+    size_t total = 0;
+    while (total < resp_max - 1) {
+        int r = mbedtls_ssl_read(&tc.ssl, (unsigned char *)resp_out + total, resp_max - 1 - total);
+        if (r <= 0) break;
+        total += r;
+    }
+    resp_out[total] = '\0';
+    tls_close(&tc);
+    return (int)total;
+}
+
+// Official Sony PSP On-Screen Keyboard (OSK) to type chat messages on PSP
+int open_psp_osk(char *out_text, size_t max_len) {
+    sceGuInit();
+    sceGuStart(GU_DIRECT, gu_list);
+    sceGuDrawBuffer(GU_PSM_8888, (void *)0, BUF_WIDTH);
+    sceGuDispBuffer(SCREEN_WIDTH, SCREEN_HEIGHT, (void *)0x88000, BUF_WIDTH);
+    sceGuFinish();
+    sceGuSync(0, 0);
+    sceGuDisplay(GU_TRUE);
+
+    unsigned short intext[128] = {0};
+    unsigned short outtext[128] = {0};
+    unsigned short desc[32] = {'E','n','t','e','r',' ','M','e','s','s','a','g','e',0};
+
+    SceUtilityOskData data;
+    memset(&data, 0, sizeof(data));
+    data.language = PSP_UTILITY_OSK_LANGUAGE_DEFAULT;
+    data.lines = 1;
+    data.unk_24 = 1;
+    data.inputtype = PSP_UTILITY_OSK_INPUTTYPE_ALL;
+    data.desc = desc;
+    data.intext = intext;
+    data.outtextlength = 127;
+    data.outtextlimit = 127;
+    data.outtext = outtext;
+
+    SceUtilityOskParams params;
+    memset(&params, 0, sizeof(params));
+    params.base.size = sizeof(params);
+    params.base.language = PSP_SYSTEMPARAM_LANGUAGE_ENGLISH;
+    params.base.buttonSwap = PSP_UTILITY_ACCEPT_CROSS;
+    params.base.graphicsThread = 17;
+    params.base.accessThread = 19;
+    params.base.fontThread = 18;
+    params.base.soundThread = 16;
+    params.datacount = 1;
+    params.data = &data;
+
+    sceUtilityOskInitStart(&params);
+
+    int done = 0;
+    while (!done && g_running) {
+        sceGuStart(GU_DIRECT, gu_list);
+        sceGuClearColor(0xFF000000);
+        sceGuClear(GU_COLOR_BUFFER_BIT);
+        sceGuFinish();
+        sceGuSync(0, 0);
+
+        switch (sceUtilityOskGetStatus()) {
+            case PSP_UTILITY_DIALOG_VISIBLE:
+                sceUtilityOskUpdate(1);
+                break;
+            case PSP_UTILITY_DIALOG_QUIT:
+                sceUtilityOskShutdownStart();
+                break;
+            case PSP_UTILITY_DIALOG_NONE:
+                done = 1;
+                break;
+            default:
+                break;
+        }
+        sceDisplayWaitVblankStart();
+        sceGuSwapBuffers();
+    }
+
+    sceGuTerm();
+    sceDisplaySetMode(0, SCREEN_WIDTH, SCREEN_HEIGHT);
+    sceDisplaySetFrameBuf((void *)0x44000000, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE);
+
+    size_t i = 0;
+    while (outtext[i] && i < max_len - 1) {
+        out_text[i] = (char)(outtext[i] & 0x7F);
+        i++;
+    }
+    out_text[i] = '\0';
+    return (int)i;
+}
+
+// ============================================================================
+// CHAT UI LOOP (PARSE & DISPLAY MESSAGES + SEND WITH SQUARE BUTTON)
+// ============================================================================
+static char api_buf[32768];
+
+void parse_and_show_messages(const char *raw_http, const char *channel_name) {
+    pspDebugScreenClear();
+    pspDebugScreenPrintf("=== PSP Discord #%s ===\n", channel_name);
+    pspDebugScreenPrintf("[SQUARE] Send Msg | [TRIANGLE] Refresh | [START] Exit\n");
+    pspDebugScreenPrintf("------------------------------------------------------------\n");
+
+    const char *body = strstr(raw_http, "\r\n\r\n");
+    if (!body) {
+        pspDebugScreenPrintf("Failed to load messages.\n");
+        return;
+    }
+    body += 4;
+
+    // Extract up to 12 recent messages ("username":"..." and "content":"...")
+    const char *cursor = body;
+    int shown = 0;
+    while (shown < 12) {
+        const char *c_key = strstr(cursor, "\"content\":\"");
+        if (!c_key) break;
+        c_key += 11;
+        const char *c_end = strchr(c_key, '"');
+        if (!c_end) break;
+
+        char content[128];
+        size_t clen = (size_t)(c_end - c_key);
+        if (clen >= sizeof(content)) clen = sizeof(content) - 1;
+        memcpy(content, c_key, clen);
+        content[clen] = '\0';
+
+        // Find author username right after content in Discord message JSON
+        char author[32] = "User";
+        const char *u_key = strstr(c_end, "\"username\":\"");
+        if (u_key) {
+            u_key += 12;
+            const char *u_end = strchr(u_key, '"');
+            if (u_end) {
+                size_t ulen = (size_t)(u_end - u_key);
+                if (ulen >= sizeof(author)) ulen = sizeof(author) - 1;
+                memcpy(author, u_key, ulen);
+                author[ulen] = '\0';
+            }
+        }
+
+        if (content[0] != '\0') {
+            pspDebugScreenPrintf("<%s> %s\n", author, content);
+            shown++;
+        }
+        cursor = c_end + 1;
+    }
 }
 
 int main(void) {
     SetupCallbacks();
-
-    // Explicitly initialize display mode & VRAM framebuffer so Vulkan/OpenGL/PSP LCD renders immediately
     sceDisplaySetMode(0, SCREEN_WIDTH, SCREEN_HEIGHT);
     sceDisplaySetFrameBuf((void *)0x44000000, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_IMMEDIATE);
 
@@ -377,44 +776,126 @@ int main(void) {
     pspDebugScreenSetBackColor(0xFF000000);
     pspDebugScreenSetTextColor(0xFFFFFFFF);
 
-    pspDebugScreenPrintf("Connecting Wi-Fi...\n");
+    pspDebugScreenPrintf("Connecting PSP Wi-Fi...\n");
     sceDisplayWaitVblankStart();
 
-    char ip_addr[32] = {0};
-    int wifi_err = connect_wifi_direct(ip_addr, sizeof(ip_addr));
-    if (wifi_err < 0 || !g_running) {
-        pspDebugScreenPrintf("Wi-Fi failed (code %d)!\n", wifi_err);
-        sceKernelDelayThread(2 * 1000 * 1000);
+    if (connect_wifi_direct() < 0) {
+        pspDebugScreenPrintf("Wi-Fi connection failed!\n");
+        sceKernelDelayThread(3 * 1000 * 1000);
         sceKernelExitGame();
         return 0;
     }
 
-    u64 tick = 0;
-    sceRtcGetCurrentTick(&tick);
-    int pair_code = 1000 + (int)(tick % 9000);
+    char token[256] = {0};
+    FILE *f = fopen("token.txt", "r");
+    if (f) {
+        fgets(token, sizeof(token), f);
+        fclose(f);
+        // Strip newline
+        char *nl = strpbrk(token, "\r\n");
+        if (nl) *nl = '\0';
+    }
 
-    char pair_url[64];
-    snprintf(pair_url, sizeof(pair_url), "http://%s:%d/pair?c=%d", ip_addr, SERVER_PORT, pair_code);
+    if (token[0] == '\0') {
+        if (discord_qr_login(token, sizeof(token)) < 0 || token[0] == '\0') {
+            pspDebugScreenClear();
+            pspDebugScreenPrintf("Discord QR Login failed or timed out.\n");
+            sceKernelDelayThread(3 * 1000 * 1000);
+            sceKernelExitGame();
+            return 0;
+        }
+        f = fopen("token.txt", "w");
+        if (f) {
+            fprintf(f, "%s", token);
+            fclose(f);
+        }
+    }
 
+    // Fetch first available server (guild) & first text channel automatically
     pspDebugScreenClear();
-    pspDebugScreenPrintf("Scan QR (START to exit): %s\n", pair_url);
-
-    render_qr_code(pair_url);
+    pspDebugScreenPrintf("Loading Discord servers & channels...\n");
     sceDisplayWaitVblankStart();
 
-    char discord_token[256] = {0};
-    run_pairing_server(discord_token, sizeof(discord_token));
+    char guild_id[32] = {0};
+    char channel_id[32] = {0};
+    char channel_name[32] = "general";
 
-    if (g_running && discord_token[0] != '\0') {
-        pspDebugScreenClear();
-        pspDebugScreenPrintf("Paired! Saved token to token.txt\n");
-        sceKernelDelayThread(2 * 1000 * 1000);
+    if (discord_https_req("GET", "/api/v9/users/@me/guilds", token, NULL, api_buf, sizeof(api_buf)) > 0) {
+        const char *body = strstr(api_buf, "\r\n\r\n");
+        if (body) extract_json_str(body + 4, "id", guild_id, sizeof(guild_id));
     }
 
-    if (g_running) {
+    if (guild_id[0] != '\0') {
+        char ch_path[96];
+        snprintf(ch_path, sizeof(ch_path), "/api/v9/guilds/%s/channels", guild_id);
+        if (discord_https_req("GET", ch_path, token, NULL, api_buf, sizeof(api_buf)) > 0) {
+            const char *body = strstr(api_buf, "\r\n\r\n");
+            if (body) {
+                // Find first text channel ("type":0)
+                const char *t0 = strstr(body + 4, "\"type\":0");
+                if (t0) {
+                    // Search backwards or nearby for "id" and "name"
+                    const char *search_start = (t0 - 150 > body + 4) ? (t0 - 150) : (body + 4);
+                    extract_json_str(search_start, "id", channel_id, sizeof(channel_id));
+                    extract_json_str(search_start, "name", channel_name, sizeof(channel_name));
+                }
+            }
+        }
+    }
+
+    if (channel_id[0] == '\0') {
+        pspDebugScreenPrintf("No text channel found! Press START to exit.\n");
+        while (g_running) {
+            SceCtrlData pad;
+            sceCtrlPeekBufferPositive(&pad, 1);
+            if (pad.Buttons & PSP_CTRL_START) break;
+            sceDisplayWaitVblankStart();
+        }
         sceKernelExitGame();
-    } else {
-        sceKernelSleepThread();
+        return 0;
     }
+
+    char msg_path[96];
+    snprintf(msg_path, sizeof(msg_path), "/api/v9/channels/%s/messages?limit=12", channel_id);
+
+    discord_https_req("GET", msg_path, token, NULL, api_buf, sizeof(api_buf));
+    parse_and_show_messages(api_buf, channel_name);
+
+    SceCtrlData pad, old_pad;
+    memset(&old_pad, 0, sizeof(old_pad));
+
+    while (g_running) {
+        sceCtrlPeekBufferPositive(&pad, 1);
+        unsigned int pressed = pad.Buttons & ~old_pad.Buttons;
+        old_pad = pad;
+
+        if (pressed & PSP_CTRL_START) {
+            break;
+        } else if (pressed & PSP_CTRL_TRIANGLE) {
+            pspDebugScreenSetXY(0, 1);
+            pspDebugScreenPrintf("Refreshing messages...                                      \n");
+            discord_https_req("GET", msg_path, token, NULL, api_buf, sizeof(api_buf));
+            parse_and_show_messages(api_buf, channel_name);
+        } else if (pressed & PSP_CTRL_SQUARE) {
+            char msg_text[128] = {0};
+            if (open_psp_osk(msg_text, sizeof(msg_text)) > 0 && msg_text[0] != '\0') {
+                char post_path[96];
+                char json_body[256];
+                snprintf(post_path, sizeof(post_path), "/api/v9/channels/%s/messages", channel_id);
+                snprintf(json_body, sizeof(json_body), "{\"content\":\"%s\"}", msg_text);
+                discord_https_req("POST", post_path, token, json_body, api_buf, sizeof(api_buf));
+
+                discord_https_req("GET", msg_path, token, NULL, api_buf, sizeof(api_buf));
+                parse_and_show_messages(api_buf, channel_name);
+            } else {
+                parse_and_show_messages(api_buf, channel_name);
+            }
+        }
+
+        sceDisplayWaitVblankStart();
+    }
+
+    if (g_running) sceKernelExitGame();
+    else sceKernelSleepThread();
     return 0;
 }

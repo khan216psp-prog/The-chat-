@@ -28,7 +28,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/base64.h>
 
-PSP_MODULE_INFO("pspClient", 0, 2, 0);
+PSP_MODULE_INFO("pspClient", 0, 2, 1);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_MAIN_THREAD_STACK_SIZE_KB(512);
 PSP_HEAP_SIZE_KB(-2048);
@@ -41,7 +41,7 @@ static unsigned int __attribute__((aligned(16))) gu_list[262144];
 static volatile int g_running = 1;
 
 // ============================================================================
-// STANDALONE QR VERSION 4-L (33x33) ENCODER (Holds up to 78 ASCII bytes)
+// STANDALONE QR VERSION 4-L (33x33) ENCODER (Holds https://discord.com<fp>)
 // ============================================================================
 #define QR_SIZE 33
 static uint8_t qr_modules[QR_SIZE][QR_SIZE];
@@ -232,7 +232,7 @@ void render_qr_code(const char *url) {
 }
 
 // ============================================================================
-// PSP SYSTEM CALLBACKS & NETWORK INIT (Exact working sequence from earlier)
+// PSP SYSTEM CALLBACKS & WI-FI CONNECTION
 // ============================================================================
 int exit_callback(int arg1, int arg2, void *common) {
     g_running = 0;
@@ -422,7 +422,7 @@ int ws_recv_text(TlsClient *tc, char *out, size_t max_out) {
 }
 
 // ============================================================================
-// DISCORD REMOTE AUTH QR LOGIN FLOW (OFFICIAL DISCORD APP SCANNER)
+// DISCORD REMOTE AUTH QR LOGIN FLOW (FIXED CRLF + /ra/ URL)
 // ============================================================================
 static void base64_to_base64url(char *str) {
     size_t w = 0;
@@ -450,9 +450,6 @@ static void extract_json_str(const char *json, const char *key, char *out, size_
 }
 
 int discord_qr_login(char *token_out, size_t token_max) {
-    pspDebugScreenPrintf("Generating RSA-2048 key (wait ~15s on PSP)...\n");
-    sceDisplayWaitVblankStart();
-
     mbedtls_pk_context pk;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
@@ -466,8 +463,32 @@ int discord_qr_login(char *token_out, size_t token_max) {
 
     mbedtls_pk_setup(&pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
     mbedtls_rsa_set_padding(mbedtls_pk_rsa(pk), MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
-    if (mbedtls_rsa_gen_key(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr_drbg, 2048, 65537) != 0) {
-        return -1;
+
+    // Load cached RSA key if saved, otherwise generate & cache it so next boots take <1s
+    FILE *kf = fopen("rsa_key.der", "rb");
+    if (kf) {
+        unsigned char kbuf[2048];
+        size_t klen = fread(kbuf, 1, sizeof(kbuf), kf);
+        fclose(kf);
+        if (mbedtls_pk_parse_key(&pk, kbuf, klen, NULL, 0) != 0) {
+            kf = NULL;
+        }
+    }
+    if (!kf) {
+        pspDebugScreenPrintf("Preparing QR security key (first boot only)...\n");
+        sceDisplayWaitVblankStart();
+        if (mbedtls_rsa_gen_key(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr_drbg, 2048, 65537) != 0) {
+            return -1;
+        }
+        unsigned char kbuf[2048];
+        int klen = mbedtls_pk_write_key_der(&pk, kbuf, sizeof(kbuf));
+        if (klen > 0) {
+            FILE *wf = fopen("rsa_key.der", "wb");
+            if (wf) {
+                fwrite(kbuf + sizeof(kbuf) - klen, 1, klen, wf);
+                fclose(wf);
+            }
+        }
     }
 
     unsigned char der_buf[512];
@@ -480,15 +501,16 @@ int discord_qr_login(char *token_out, size_t token_max) {
     mbedtls_base64_encode(pub_b64, sizeof(pub_b64), &pub_b64_len, der_start, der_len);
     pub_b64[pub_b64_len] = '\0';
 
-    pspDebugScreenPrintf("Connecting to Discord Remote Auth...\n");
+    pspDebugScreenPrintf("Fetching Discord QR code...\n");
     sceDisplayWaitVblankStart();
 
     TlsClient tc;
-    if (tls_connect(&tc, "remote-auth-gateway.discord.gg", 443) < 0) {
-        return -3;
+    int tls_err = tls_connect(&tc, "remote-auth-gateway.discord.gg", 443);
+    if (tls_err < 0) {
+        return -10 + tls_err; // -11 DNS, -12 socket, -13 TCP, -14 TLS handshake
     }
 
-    // Proper CRLF (\r\n) on every WebSocket upgrade header line
+    // Properly formatted WebSocket Upgrade with \r\n after Origin header!
     const char *ws_req =
         "GET /?v=2 HTTP/1.1\r\n"
         "Host: remote-auth-gateway.discord.gg\r\n"

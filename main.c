@@ -28,7 +28,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/base64.h>
 
-PSP_MODULE_INFO("pspClient", 0, 3, 2);
+PSP_MODULE_INFO("pspClient", 0, 3, 4);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_MAIN_THREAD_STACK_SIZE_KB(512);
 PSP_HEAP_SIZE_KB(-2048);
@@ -497,10 +497,13 @@ static void extract_json_str(const char *json, const char *key, char *out, size_
     if (!json || !key || !out || max == 0) return;
     out[0] = '\0';
     char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
     const char *p = strstr(json, pat);
     if (!p) return;
     p += strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return;
+    p++;
     const char *e = strchr(p, '"');
     if (!e) return;
     size_t len = (size_t)(e - p);
@@ -584,7 +587,7 @@ int discord_qr_login(char *token_out, size_t token_max) {
         "Host: remote-auth-gateway.discord.gg\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
-        "Origin: https://discord.com" "\r\n"
+        "Origin: https://discord.com"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n");
     mbedtls_ssl_write(&g_tls.ssl, (const unsigned char *)ws_req, strlen(ws_req));
@@ -598,7 +601,7 @@ int discord_qr_login(char *token_out, size_t token_max) {
     }
     http_hdr[hn] = '\0';
     if (!strstr(http_hdr, "101")) {
-        http_hdr[60] = '\0';
+        http_hdr[70] = '\0';
         pspDebugScreenPrintf("Err: WS rejected: %s\n", http_hdr);
         tls_close(&g_tls);
         goto fail_pk;
@@ -621,23 +624,37 @@ int discord_qr_login(char *token_out, size_t token_max) {
         extract_json_str(g_ws_msg, "op", op, sizeof(op));
 
         if (strcmp(op, "hello") == 0) {
+            pspDebugScreenPrintf("Gateway hello -> sending public key...\n");
+            sceDisplayWaitVblankStart();
             snprintf(g_ws_out, sizeof(g_ws_out), "{\"op\":\"init\",\"encoded_public_key\":\"%s\"}", g_pub_b64);
             ws_send_text(&g_tls, g_ws_out);
         } else if (strcmp(op, "nonce_proof") == 0) {
+            pspDebugScreenPrintf("Gateway nonce_proof -> decrypting...\n");
+            sceDisplayWaitVblankStart();
             char enc_nonce[512];
             extract_json_str(g_ws_msg, "encrypted_nonce", enc_nonce, sizeof(enc_nonce));
-            if (enc_nonce[0] == '\0') break;
+            if (enc_nonce[0] == '\0') {
+                pspDebugScreenPrintf("Err: empty encrypted_nonce\n");
+                break;
+            }
 
             unsigned char cipher[256];
             size_t cipher_len = 0;
             if (mbedtls_base64_decode(cipher, sizeof(cipher), &cipher_len,
-                                      (unsigned char *)enc_nonce, strlen(enc_nonce)) != 0) break;
+                                      (unsigned char *)enc_nonce, strlen(enc_nonce)) != 0) {
+                pspDebugScreenPrintf("Err: nonce base64 decode failed\n");
+                break;
+            }
 
             unsigned char plain[64];
             size_t plain_len = 0;
-            if (mbedtls_rsa_rsaes_oaep_decrypt(
+            int dec_ret = mbedtls_rsa_rsaes_oaep_decrypt(
                     mbedtls_pk_rsa(g_pk), mbedtls_ctr_drbg_random, &g_pk_drbg,
-                    MBEDTLS_RSA_PRIVATE, NULL, 0, &plain_len, cipher, plain, sizeof(plain)) != 0) break;
+                    MBEDTLS_RSA_PRIVATE, NULL, 0, &plain_len, cipher, plain, sizeof(plain));
+            if (dec_ret != 0) {
+                pspDebugScreenPrintf("Err: RSA OAEP decrypt failed (%d)\n", dec_ret);
+                break;
+            }
 
             unsigned char hash[32];
             mbedtls_sha256(plain, plain_len, hash, 0);
@@ -653,10 +670,13 @@ int discord_qr_login(char *token_out, size_t token_max) {
         } else if (strcmp(op, "pending_remote_init") == 0) {
             char fp[128];
             extract_json_str(g_ws_msg, "fingerprint", fp, sizeof(fp));
-            if (fp[0] == '\0') break;
+            if (fp[0] == '\0') {
+                pspDebugScreenPrintf("Err: empty fingerprint\n");
+                break;
+            }
 
             char ra_url[192];
-            snprintf(ra_url, sizeof(ra_url), "https://discord.com" "/ra/%s", fp);
+            snprintf(ra_url, sizeof(ra_url), "https://discord.com", fp);
 
             pspDebugScreenClear();
             pspDebugScreenPrintf("Open Discord App -> Scan QR (START to exit):\n");
@@ -684,6 +704,10 @@ int discord_qr_login(char *token_out, size_t token_max) {
                 token_out[tok_len] = '\0';
                 success = 1;
             }
+            break;
+        } else {
+            g_ws_msg[70] = '\0';
+            pspDebugScreenPrintf("Err: unknown msg: %s\n", g_ws_msg);
             break;
         }
     }
@@ -839,36 +863,22 @@ void parse_and_show_messages(const char *raw_http, const char *channel_name) {
     const char *cursor = body;
     int shown = 0;
     while (shown < 12) {
-        const char *c_key = strstr(cursor, "\"content\":\"");
+        const char *c_key = strstr(cursor, "\"content\"");
         if (!c_key) break;
-        c_key += 11;
-        const char *c_end = strchr(c_key, '"');
-        if (!c_end) break;
-
         char content[128];
-        size_t clen = (size_t)(c_end - c_key);
-        if (clen >= sizeof(content)) clen = sizeof(content) - 1;
-        memcpy(content, c_key, clen);
-        content[clen] = '\0';
+        extract_json_str(c_key, "content", content, sizeof(content));
 
         char author[32] = "User";
-        const char *u_key = strstr(c_end, "\"username\":\"");
+        const char *u_key = strstr(c_key, "\"username\"");
         if (u_key) {
-            u_key += 12;
-            const char *u_end = strchr(u_key, '"');
-            if (u_end) {
-                size_t ulen = (size_t)(u_end - u_key);
-                if (ulen >= sizeof(author)) ulen = sizeof(author) - 1;
-                memcpy(author, u_key, ulen);
-                author[ulen] = '\0';
-            }
+            extract_json_str(u_key, "username", author, sizeof(author));
         }
 
         if (content[0] != '\0') {
             pspDebugScreenPrintf("<%s> %s\n", author, content);
             shown++;
         }
-        cursor = c_end + 1;
+        cursor = c_key + 9;
     }
 }
 
@@ -942,6 +952,7 @@ int main(void) {
             const char *body = strstr(api_buf, "\r\n\r\n");
             if (body) {
                 const char *t0 = strstr(body + 4, "\"type\":0");
+                if (!t0) t0 = strstr(body + 4, "\"type\": 0");
                 if (t0) {
                     const char *search_start = (t0 - 150 > body + 4) ? (t0 - 150) : (body + 4);
                     extract_json_str(search_start, "id", channel_id, sizeof(channel_id));

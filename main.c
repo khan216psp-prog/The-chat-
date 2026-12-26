@@ -28,7 +28,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/base64.h>
 
-PSP_MODULE_INFO("pspClient", 0, 3, 1);
+PSP_MODULE_INFO("pspClient", 0, 3, 2);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_MAIN_THREAD_STACK_SIZE_KB(512);
 PSP_HEAP_SIZE_KB(-2048);
@@ -275,8 +275,25 @@ int connect_wifi_direct(void) {
 }
 
 // ============================================================================
-// MBEDTLS SOCKET TRANSPORT
+// NATIVE PSP DNS RESOLVER + MBEDTLS SOCKET TRANSPORT
 // ============================================================================
+static uint8_t resolver_buf[1024];
+
+int psp_resolve_host(const char *hostname, struct in_addr *out_addr) {
+    int rid = -1;
+    if (sceNetResolverCreate(&rid, resolver_buf, sizeof(resolver_buf)) == 0) {
+        int res = sceNetResolverStartNtoA(rid, hostname, out_addr, 2, 3);
+        sceNetResolverDelete(rid);
+        if (res == 0) return 0;
+    }
+    struct hostent *he = gethostbyname(hostname);
+    if (he && he->h_addr_list && he->h_addr_list[0]) {
+        memcpy(out_addr, he->h_addr_list[0], sizeof(struct in_addr));
+        return 0;
+    }
+    return -1;
+}
+
 typedef struct {
     int fd;
     int active;
@@ -321,19 +338,23 @@ int tls_connect(TlsClient *tc, const char *host, int port) {
     memset(tc, 0, sizeof(TlsClient));
     tc->fd = -1;
 
-    struct hostent *he = gethostbyname(host);
-    if (!he || !he->h_addr_list || !he->h_addr_list[0]) return -1;
+    struct in_addr ip;
+    memset(&ip, 0, sizeof(ip));
+    if (psp_resolve_host(host, &ip) < 0) return -1;
 
     tc->fd = sceNetInetSocket(AF_INET, SOCK_STREAM, 0);
     if (tc->fd < 0) return -2;
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
+    addr.sin_len = sizeof(addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    memcpy(&addr.sin_addr, he->h_addr_list[0], he->h_length);
+    addr.sin_addr = ip;
 
     if (sceNetInetConnect(tc->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int err = sceNetInetGetErrno();
+        pspDebugScreenPrintf("TCP err: %d (IP: %s)\n", err, inet_ntoa(ip));
         sceNetInetClose(tc->fd);
         tc->fd = -1;
         return -3;
@@ -450,7 +471,7 @@ int ws_recv_text(TlsClient *tc, char *out, size_t max_out) {
 }
 
 // ============================================================================
-// DISCORD REMOTE AUTH QR LOGIN FLOW (WITH DIAGNOSTIC STATUS)
+// DISCORD REMOTE AUTH QR LOGIN FLOW
 // ============================================================================
 static mbedtls_pk_context g_pk;
 static mbedtls_entropy_context g_pk_entropy;
@@ -563,7 +584,7 @@ int discord_qr_login(char *token_out, size_t token_max) {
         "Host: remote-auth-gateway.discord.gg\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
-        "Origin: https://discord.com"
+        "Origin: https://discord.com" "\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n");
     mbedtls_ssl_write(&g_tls.ssl, (const unsigned char *)ws_req, strlen(ws_req));
@@ -635,7 +656,7 @@ int discord_qr_login(char *token_out, size_t token_max) {
             if (fp[0] == '\0') break;
 
             char ra_url[192];
-            snprintf(ra_url, sizeof(ra_url), "https://discord.com", fp);
+            snprintf(ra_url, sizeof(ra_url), "https://discord.com" "/ra/%s", fp);
 
             pspDebugScreenClear();
             pspDebugScreenPrintf("Open Discord App -> Scan QR (START to exit):\n");

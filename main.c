@@ -412,14 +412,16 @@ int main(void) {
         return 0;
     }
 
-    const char *ws_req =
+    char ws_req[512];
+    snprintf(ws_req, sizeof(ws_req),
         "GET /?v=2 HTTP/1.1\r\n"
         "Host: remote-auth-gateway.discord.gg\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
-        "Origin: https://discord.com"
+        "Origin: https://%s\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n";
+        "Sec-WebSocket-Version: 13\r\n\r\n",
+        "discord.com");
     mbedtls_ssl_write(&ssl, (const unsigned char *)ws_req, strlen(ws_req));
 
     char http_hdr[1024];
@@ -451,7 +453,7 @@ int main(void) {
         if (strstr(msg, "\"pending_remote_init\"")) {
             char fp[128], qr_url[192];
             if (extract_json_str(msg, "fingerprint", fp, sizeof(fp))) {
-                snprintf(qr_url, sizeof(qr_url), "https://discord.com", fp);
+                snprintf(qr_url, sizeof(qr_url), "https://%s/ra/%s", "discord.com", fp);
                 qr_encode(qr_url);
                 pspDebugScreenClear();
                 printf("Scan this QR code with Discord Mobile App:\n");

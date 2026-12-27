@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 
+#include "mbedtls/version.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
@@ -39,8 +40,9 @@ struct psp_sockaddr_in {
 
 static uint16_t psp_htons(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
 
-int exit_callback(int a, int b, void *c) { exit_request = 1; return 0; }
+int exit_callback(int a, int b, void *c) { (void)a; (void)b; (void)c; exit_request = 1; return 0; }
 int callback_thread(SceSize args, void *argp) {
+    (void)args; (void)argp;
     int cbid = sceKernelCreateCallback("Exit Callback", exit_callback, NULL);
     sceKernelRegisterExitCallback(cbid);
     sceKernelSleepThreadCB();
@@ -339,6 +341,16 @@ static int extract_json_str(const char *json, const char *key, char *out, int ou
     return 1;
 }
 
+static int rsa_oaep_decrypt_compat(mbedtls_rsa_context *rsa, mbedtls_ctr_drbg_context *ctr, const unsigned char *in, unsigned char *out, size_t out_max, size_t *olen) {
+#if MBEDTLS_VERSION_MAJOR >= 3
+    mbedtls_rsa_set_padding(rsa, MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
+    return mbedtls_rsa_rsaes_oaep_decrypt(rsa, mbedtls_ctr_drbg_random, ctr, NULL, 0, olen, in, out, out_max);
+#else
+    mbedtls_rsa_set_padding(rsa, MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
+    return mbedtls_rsa_rsaes_oaep_decrypt(rsa, mbedtls_ctr_drbg_random, ctr, MBEDTLS_RSA_PRIVATE, NULL, 0, olen, in, out, out_max);
+#endif
+}
+
 int init_network(void) {
     sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
     sceUtilityLoadNetModule(PSP_NET_MODULE_INET);
@@ -451,8 +463,7 @@ int main(void) {
             if (extract_json_str(msg, "encrypted_nonce", enc_nonce, sizeof(enc_nonce))) {
                 size_t rlen = 0, olen = 0;
                 mbedtls_base64_decode(raw_nonce, sizeof(raw_nonce), &rlen, (const unsigned char *)enc_nonce, strlen(enc_nonce));
-                mbedtls_rsa_set_padding(mbedtls_pk_rsa(pk), MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
-                mbedtls_rsa_rsaes_oaep_decrypt(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr, MBEDTLS_RSA_PRIVATE, NULL, 0, &olen, raw_nonce, dec_nonce, sizeof(dec_nonce));
+                rsa_oaep_decrypt_compat(mbedtls_pk_rsa(pk), &ctr, raw_nonce, dec_nonce, sizeof(dec_nonce), &olen);
                 mbedtls_sha256(dec_nonce, olen, hash, 0);
                 mbedtls_base64_encode((unsigned char *)proof_b64, sizeof(proof_b64), &olen, hash, 32);
                 for (size_t i = 0; i < olen; i++) {
@@ -469,8 +480,7 @@ int main(void) {
             if (extract_json_str(msg, "encrypted_token", enc_tok, sizeof(enc_tok))) {
                 size_t rlen = 0, olen = 0;
                 mbedtls_base64_decode(raw_tok, sizeof(raw_tok), &rlen, (const unsigned char *)enc_tok, strlen(enc_tok));
-                mbedtls_rsa_set_padding(mbedtls_pk_rsa(pk), MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
-                mbedtls_rsa_rsaes_oaep_decrypt(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr, MBEDTLS_RSA_PRIVATE, NULL, 0, &olen, raw_tok, (unsigned char *)discord_token, sizeof(discord_token) - 1);
+                rsa_oaep_decrypt_compat(mbedtls_pk_rsa(pk), &ctr, raw_tok, (unsigned char *)discord_token, sizeof(discord_token) - 1, &olen);
                 discord_token[olen] = '\0';
                 break;
             }

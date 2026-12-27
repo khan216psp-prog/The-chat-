@@ -53,7 +53,6 @@ void setup_callbacks(void) {
 
 /* =========================================================================
  * QR Code Generator (Version 5, 37x37 modules, ECC-L, up to 106 chars)
- * Fits full https://discord.com<43-char-fingerprint> (67 chars)
  * ========================================================================= */
 #define QR_SIZE 37
 static uint8_t qr_grid[QR_SIZE][QR_SIZE];
@@ -119,7 +118,6 @@ static void qr_encode(const char *text) {
         qr_func[QR_SIZE - 1 - i][8] = 1;
     }
 
-    /* Version 5-L: 108 data codewords + 26 EC codewords = 134 total */
     uint8_t cw[134];
     memset(cw, 0, sizeof(cw));
     int len = (int)strlen(text);
@@ -195,7 +193,6 @@ static void qr_encode(const char *text) {
 }
 
 static void draw_qr_clean(void) {
-    /* Crisp, glitch-free rendering using debug screen character cells */
     int ox = 15;
     for (int y = -1; y <= QR_SIZE; y++) {
         pspDebugScreenSetXY(ox, y + 2);
@@ -214,6 +211,7 @@ static void draw_qr_clean(void) {
  * PSP Networking + mbedTLS Transport
  * ========================================================================= */
 static int psp_entropy_source(void *data, unsigned char *output, size_t len, size_t *olen) {
+    (void)data;
     u64 tick;
     sceRtcGetCurrentTick(&tick);
     for (size_t i = 0; i < len; i++) {
@@ -271,7 +269,12 @@ static int connect_host_tls(const char *host, int port, int *out_sock, mbedtls_s
     mbedtls_ssl_set_hostname(ssl, host);
     mbedtls_ssl_set_bio(ssl, out_sock, tls_net_send, tls_net_recv, NULL);
 
-    while (mbedtls_ssl_handshake(ssl) != 0) {}
+    int ret;
+    while ((ret = mbedtls_ssl_handshake(ssl)) != 0) {
+        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            return -5;
+        }
+    }
     return 0;
 }
 
@@ -279,7 +282,7 @@ static void ws_send_text(mbedtls_ssl_context *ssl, const char *json) {
     size_t len = strlen(json);
     uint8_t hdr[14];
     size_t hlen = 0;
-    hdr[0] = 0x81; /* FIN + Text frame */
+    hdr[0] = 0x81;
     if (len < 126) {
         hdr[1] = (uint8_t)(0x80 | len);
         hlen = 2;
@@ -293,7 +296,8 @@ static void ws_send_text(mbedtls_ssl_context *ssl, const char *json) {
     memcpy(hdr + hlen, mask, 4);
     hlen += 4;
 
-    uint8_t *frame = malloc(hlen + len);
+    uint8_t *frame = (uint8_t *)malloc(hlen + len);
+    if (!frame) return;
     memcpy(frame, hdr, hlen);
     for (size_t i = 0; i < len; i++) frame[hlen + i] = (uint8_t)json[i] ^ mask[i & 3];
     mbedtls_ssl_write(ssl, frame, hlen + len);
@@ -306,13 +310,13 @@ static int ws_recv_text(mbedtls_ssl_context *ssl, char *out, int max_len) {
     uint64_t plen = hdr[1] & 0x7F;
     if (plen == 126) {
         uint8_t ext[2];
-        mbedtls_ssl_read(ssl, ext, 2);
-        plen = (ext[0] << 8) | ext[1];
+        if (mbedtls_ssl_read(ssl, ext, 2) <= 0) return -1;
+        plen = (uint64_t)((ext[0] << 8) | ext[1]);
     }
     int to_read = (plen < (uint64_t)(max_len - 1)) ? (int)plen : (max_len - 1);
     int got = 0;
     while (got < to_read) {
-        int r = mbedtls_ssl_read(ssl, (unsigned char *)out + got, to_read - got);
+        int r = mbedtls_ssl_read(ssl, (unsigned char *)out + got, (size_t)(to_read - got));
         if (r <= 0) break;
         got += r;
     }
@@ -330,7 +334,7 @@ static int extract_json_str(const char *json, const char *key, char *out, int ou
     if (!e) return 0;
     int n = (int)(e - p);
     if (n >= out_sz) n = out_sz - 1;
-    memcpy(out, p, n);
+    memcpy(out, p, (size_t)n);
     out[n] = '\0';
     return 1;
 }
@@ -379,7 +383,6 @@ int main(void) {
     mbedtls_pk_setup(&pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
     mbedtls_rsa_gen_key(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr, 2048, 65537);
 
-    /* Export DER public key -> Base64 */
     unsigned char der_buf[512];
     int der_len = mbedtls_pk_write_pubkey_der(&pk, der_buf, sizeof(der_buf));
     unsigned char *der_start = der_buf + sizeof(der_buf) - der_len;
@@ -397,7 +400,6 @@ int main(void) {
         return 0;
     }
 
-    /* WebSocket HTTP Upgrade */
     const char *ws_req =
         "GET /?v=2 HTTP/1.1\r\n"
         "Host: remote-auth-gateway.discord.gg\r\n"
@@ -410,7 +412,14 @@ int main(void) {
 
     char http_hdr[1024];
     int hlen = mbedtls_ssl_read(&ssl, (unsigned char *)http_hdr, sizeof(http_hdr) - 1);
-    if (hlen <= 0 || !strstr(http_hdr, "101")) {
+    if (hlen <= 0) {
+        printf("Discord Gateway closed connection.\n");
+        sceKernelDelayThread(4 * 1000 * 1000);
+        sceKernelExitGame();
+        return 0;
+    }
+    http_hdr[hlen] = '\0';
+    if (!strstr(http_hdr, "101")) {
         printf("Discord Gateway rejected WebSocket upgrade.\n");
         sceKernelDelayThread(4 * 1000 * 1000);
         sceKernelExitGame();
@@ -418,13 +427,12 @@ int main(void) {
     }
 
     char msg[4096];
-    ws_recv_text(&ssl, msg, sizeof(msg)); /* hello */
+    ws_recv_text(&ssl, msg, sizeof(msg));
 
     char init_msg[1024];
     snprintf(init_msg, sizeof(init_msg), "{\"op\":\"init\",\"encoded_public_key\":\"%s\"}", pub_b64);
     ws_send_text(&ssl, init_msg);
 
-    /* Wait for pending_remote_init -> fingerprint */
     while (!exit_request) {
         if (ws_recv_text(&ssl, msg, sizeof(msg)) <= 0) break;
 
@@ -438,15 +446,15 @@ int main(void) {
                 draw_qr_clean();
             }
         } else if (strstr(msg, "\"nonce_proof\"")) {
-            char enc_nonce[512], raw_nonce[512], dec_nonce[256], hash[32], proof_b64[128], reply[256];
+            char enc_nonce[512], proof_b64[128], reply[256];
+            unsigned char raw_nonce[512], dec_nonce[256], hash[32];
             if (extract_json_str(msg, "encrypted_nonce", enc_nonce, sizeof(enc_nonce))) {
                 size_t rlen = 0, olen = 0;
-                mbedtls_base64_decode(raw_nonce, sizeof(raw_nonce), &rlen, (unsigned char *)enc_nonce, strlen(enc_nonce));
+                mbedtls_base64_decode(raw_nonce, sizeof(raw_nonce), &rlen, (const unsigned char *)enc_nonce, strlen(enc_nonce));
                 mbedtls_rsa_set_padding(mbedtls_pk_rsa(pk), MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
-                mbedtls_rsa_rsaes_oaep_decrypt(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr, MBEDTLS_RSA_PRIVATE, NULL, 0, &olen, raw_nonce, (unsigned char *)dec_nonce, sizeof(dec_nonce));
-                mbedtls_sha256((unsigned char *)dec_nonce, olen, (unsigned char *)hash, 0);
-                mbedtls_base64_encode((unsigned char *)proof_b64, sizeof(proof_b64), &olen, (unsigned char *)hash, 32);
-                /* URL-safe base64 without padding */
+                mbedtls_rsa_rsaes_oaep_decrypt(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr, MBEDTLS_RSA_PRIVATE, NULL, 0, &olen, raw_nonce, dec_nonce, sizeof(dec_nonce));
+                mbedtls_sha256(dec_nonce, olen, hash, 0);
+                mbedtls_base64_encode((unsigned char *)proof_b64, sizeof(proof_b64), &olen, hash, 32);
                 for (size_t i = 0; i < olen; i++) {
                     if (proof_b64[i] == '+') proof_b64[i] = '-';
                     else if (proof_b64[i] == '/') proof_b64[i] = '_';
@@ -456,12 +464,13 @@ int main(void) {
                 ws_send_text(&ssl, reply);
             }
         } else if (strstr(msg, "\"finish\"")) {
-            char enc_tok[1024], raw_tok[512];
+            char enc_tok[1024];
+            unsigned char raw_tok[512];
             if (extract_json_str(msg, "encrypted_token", enc_tok, sizeof(enc_tok))) {
                 size_t rlen = 0, olen = 0;
-                mbedtls_base64_decode((unsigned char *)raw_tok, sizeof(raw_tok), &rlen, (unsigned char *)enc_tok, strlen(enc_tok));
+                mbedtls_base64_decode(raw_tok, sizeof(raw_tok), &rlen, (const unsigned char *)enc_tok, strlen(enc_tok));
                 mbedtls_rsa_set_padding(mbedtls_pk_rsa(pk), MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA256);
-                mbedtls_rsa_rsaes_oaep_decrypt(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr, MBEDTLS_RSA_PRIVATE, NULL, 0, &olen, (unsigned char *)raw_tok, (unsigned char *)discord_token, sizeof(discord_token) - 1);
+                mbedtls_rsa_rsaes_oaep_decrypt(mbedtls_pk_rsa(pk), mbedtls_ctr_drbg_random, &ctr, MBEDTLS_RSA_PRIVATE, NULL, 0, &olen, raw_tok, (unsigned char *)discord_token, sizeof(discord_token) - 1);
                 discord_token[olen] = '\0';
                 break;
             }
